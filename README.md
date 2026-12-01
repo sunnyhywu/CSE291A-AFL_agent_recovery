@@ -7,7 +7,8 @@ preserving correct and safe task execution?
 
 **Status:** Phase 1 (fault injection and propagation measurement) is complete. Phase 2 (selective
 recovery) is implemented and evaluated on the 389 seed-42 mid-position faults, with cached and live
-model calls; the compensation measurement and further experiments are in progress.
+model calls, including compensation, misidentified faults, a safety margin and recovery triggered
+by the LLM verifier, and three live repeats for variability; the final report is in progress.
 
 **Start here:** the [Phase 1 report](docs/report/phase1_report.pdf). A longer writeup is in
 [docs/PHASE1.md](docs/PHASE1.md). Phase 2 progress, results and next steps are in
@@ -30,8 +31,17 @@ CSV and fault schedule, and [results/examples/](results/examples/) has one clean
 | Fuzzer versus random pilot | `fuzz-pilot` | 192 |
 | Phase 2: selective recovery, cached (cutoff/invalidate x reset/auto) | `recovery-mid` | 389 (1,556 recoveries) |
 | Phase 2: selective recovery, live calls (cutoff/invalidate x reset) | `recovery-live-mid` | 389 (778 recoveries) |
+| Phase 2: detected at the fault (cutoff, auto) | `recovery-at-fault-mid` | 389 (389 recoveries) |
+| Phase 2: compensation, detected before the final action (auto) | `recovery-compensate-mid` | 389 (778 recoveries) |
+| Phase 2: misidentified fault (exact / one step early / late) | `recovery-misidentified-mid` | 389 (2,334 recoveries) |
+| Phase 2: cutoff with a safety margin of 1 or 2 steps | `recovery-margin-mid` | 389 (2,334 recoveries) |
+| Phase 2: recovery triggered by the LLM verifier (margin 0/1/2/4) | `recovery-detected-mid` | 389 (1,556 runs, 844 recoveries) |
+| Phase 2: live repeats (cutoff/invalidate x reset x 3) | `recovery-live-repeat` | 49 (294 recoveries) |
 
-Phase 2 is compared with the Phase 1 baselines in [recovery-comparison.md](results/recovery-comparison.md).
+Phase 2 is compared with the Phase 1 baselines in [recovery-comparison.md](results/recovery-comparison.md);
+the other Phase 2 reports are [compensation.md](results/compensation.md),
+[bookkeeping.md](results/bookkeeping.md), [misidentified.md](results/misidentified.md),
+[detection.md](results/detection.md) and [variability.md](results/variability.md).
 `recovery-pilot` and `recovery-live-pilot` are 21-episode pilots.
 
 `eval-*` holds the earlier single-LLM comparison, and `pilot-*` holds development runs.

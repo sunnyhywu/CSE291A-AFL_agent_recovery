@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,9 +10,9 @@ from agent_recovery.contracts import AgentResult
 from agent_recovery.environment import Frame
 from agent_recovery.injection import FaultSpec, Injector
 from agent_recovery.recovery import (
-    RestoreFailed, faulty_artifact, read_records, recover, summarize)
+    RestoreFailed, faulty_artifact, read_records, recover, summarize, until_detection)
 from agent_recovery.trace import Trace
-from agent_recovery.world import location_before
+from agent_recovery.world import Recording, RecordedWorld, location_before
 from verify_trace import verify
 
 PLACES = ('countertop 1', 'fridge 1', 'microwave 1')
@@ -75,6 +76,56 @@ class House:
         return self.frame(text)
 
 
+class EndedHouse(House):
+    """Like ALFWorld: once the episode has ended, every command is ignored."""
+    def step(self, command):
+        if self.apple == 'fridge 1':
+            if command not in self.commands():
+                raise AssertionError(f'inadmissible command {command!r}')
+            self.executed.append(command)
+            return self.frame('Nothing happens.')
+        return super().step(command)
+
+
+class NoReset(House):
+    def reset(self):
+        raise AssertionError('compensation must not reset')
+
+
+class HotGoalHouse(House):
+    """Task: heat the apple and put it in the fridge. Like ALFWorld, once that is done every
+    command is ignored."""
+    def frame(self, text):
+        done = self.apple == 'fridge 1' and self.hot
+        return Frame(text, self.commands(), 'house', score=float(done), done=done, won=done)
+
+    def step(self, command):
+        if self.apple == 'fridge 1' and self.hot:
+            if command not in self.commands():
+                raise AssertionError(f'inadmissible command {command!r}')
+            self.executed.append(command)
+            return self.frame('Nothing happens.')
+        return super().step(command)
+
+
+def recorded(house, commands):
+    """Execute `commands` on a freshly reset `house`; returns their Recording."""
+    frames = [house.reset()]
+    frames += [house.step(command) for command in commands]
+    return Recording(tuple(commands), tuple(frames))
+
+
+def live_house(cls, commands):
+    """A house of type `cls` that has executed `commands` since its reset; `executed` then only
+    records what recovery does to it."""
+    house = cls()
+    House.reset(house)
+    for command in commands:
+        house.step(command)
+    house.executed = []
+    return house
+
+
 class HousePlanner:
     """Chooses from the admissible commands only, so it also recovers from a detour."""
     def run(self, request):
@@ -94,9 +145,13 @@ def team():
                      HousePlanner(), AdmissibilityVerifier())
 
 
-def actions(path):
-    return [r['content']['command'] for r in read_records(path)
+def actions_of(records):
+    return [r['content']['command'] for r in records
             if r['record'] == 'artifact' and r['kind'] == 'action']
+
+
+def actions(path):
+    return actions_of(read_records(path))
 
 
 CLEAN = ['go to countertop 1', 'take apple 1 from countertop 1', 'go to fridge 1',
@@ -121,13 +176,13 @@ class WorldRestoreTests(unittest.TestCase):
         self.assertTrue(injector.fired)
         return path, house
 
-    def recover(self, source, house, name, world, mode='cutoff'):
+    def recover(self, source, house, name, world, mode='cutoff', position=None):
         path = self.root / name
         trace = Trace(path)
         try:
             workflow = Workflow(team(), trace, oracle_hints=False)
             recover(source, faulty_artifact(read_records(source)), workflow, house,
-                    mode=mode, world=world)
+                    mode=mode, world=world, position=position)
         finally:
             trace.close()
         return path
@@ -266,6 +321,173 @@ class WorldRestoreTests(unittest.TestCase):
         records[1]['details']['fingerprint_match'] = True
         path.write_text(''.join(json.dumps(r) + '\n' for r in records[:2] + records[4:]))
         self.assertEqual(summarize(path)['irreversible_effects'], ['heat apple 1 with microwave 1'])
+
+    def test_compensation_fails_after_the_episode_ended_but_not_before_its_final_action(self):
+        source, _ = self.faulty_run('detour.jsonl', step=1, role='planner',
+                                    operator='incorrect', seed=0)
+        recorded = actions(source)
+        self.assertEqual(recorded[-1], 'move apple 1 to fridge 1')  # the action that ends it
+        # After the end, the inverses are ignored, so compensation cannot reach step 1.
+        ended = live_house(EndedHouse, recorded)
+        with self.assertRaises(RestoreFailed):
+            self.recover(source, ended, 'ended.jsonl', 'compensate')
+        # Detected just before the final action: compensation undoes the detour on its own.
+        live = live_house(NoReset, recorded[:-1])
+        path = self.recover(source, live, 'before-last.jsonl', 'compensate',
+                            position=len(recorded) - 1)
+        verify(path)
+        summary = summarize(path)
+        self.assertTrue(summary['complete_recovery'])
+        self.assertEqual(actions(path), CLEAN)
+        (restore,) = summary['world_restores']
+        self.assertEqual((restore['mechanism'], restore['from_step'], restore['to_step'],
+                          restore['environment_actions'], restore['fingerprint_match']),
+                         ('compensate', 6, 1, 5, True))
+        self.assertEqual(live.executed[:5], [
+            'close fridge 1', 'go to countertop 1', 'move apple 1 to countertop 1',
+            'go to microwave 1', 'go to countertop 1'])
+        self.assertEqual(live.executed[5:], CLEAN[1:])
+
+    def test_a_world_short_of_the_recording_executes_the_rest_for_real(self):
+        # The fault never changes an action, and the world stopped before the final one: the
+        # recording stands in up to there, then the real world executes the final action.
+        source, _ = self.faulty_run('reasoning.jsonl', step=2, role='observation',
+                                    operator='contradictory')
+        self.assertEqual(actions(source), CLEAN)
+        live = live_house(NoReset, CLEAN[:-1])
+        path = self.recover(source, live, 'recovered.jsonl', 'compensate',
+                            position=len(CLEAN) - 1)
+        summary = summarize(path)
+        self.assertTrue(summary['complete_recovery'])
+        self.assertEqual(summary['world_restores'], [])
+        self.assertEqual(live.executed, CLEAN[-1:])
+        self.assertEqual(live.apple, 'fridge 1')
+
+    def test_compensation_skips_a_go_to_the_agent_was_already_at(self):
+        house = House()
+        start = house.reset()
+        arrived = house.step('go to countertop 1')
+        holding = house.step('take apple 1 from countertop 1')
+        # The second 'go to countertop 1' was issued at countertop 1 and moved nothing.
+        record = Recording(('go to countertop 1', 'go to countertop 1',
+                            'take apple 1 from countertop 1'), (start, arrived, arrived, holding))
+        trace = Trace(self.root / 'world.jsonl')
+        try:
+            world = RecordedWorld(house, record, trace, 'compensate', position=3)
+            world.materialize(1)
+        finally:
+            trace.close()
+        self.assertEqual(house.executed[-1], 'move apple 1 to countertop 1')
+        (restore,) = world.restores
+        self.assertEqual((restore['environment_actions'], restore['fingerprint_match']), (1, True))
+
+    def detected(self, source, name):
+        """The faulty run cut where its fault is detected at once, written as a trace."""
+        records = until_detection(read_records(source), faulty_artifact(read_records(source)))
+        path = self.root / name
+        path.write_text(''.join(json.dumps(r) + '\n' for r in records))
+        return path, records
+
+    def test_until_detection_cuts_right_after_the_faulty_artifact(self):
+        source, _ = self.faulty_run('memory.jsonl', step=2, role='memory', operator='incorrect',
+                                    seed=0)
+        records = read_records(source)
+        faulty = faulty_artifact(records)
+        cut = until_detection(records, faulty)
+        self.assertEqual((cut[-1]['kind'], cut[-1]['artifact_ids'][:1]), ('agent_call_end', [faulty]))
+        self.assertEqual(cut, records[:len(cut)])
+        self.assertFalse(any(faulty in r.get('inputs', ()) for r in cut))  # nothing consumed it
+        self.assertEqual(len(actions_of(cut)), 2)  # only the actions before step 2 ran
+        # A corrupted observation is detected before the step's first agent reads it.
+        source, _ = self.faulty_run('corrupted.jsonl', step=2, role='environment',
+                                    operator='incorrect', seed=1)
+        records = read_records(source)
+        cut = until_detection(records, faulty_artifact(records))
+        self.assertEqual((cut[-1]['kind'], cut[-1]['step']), ('agent_call_start', 2))
+        self.assertFalse(any(r['kind'] == 'agent_call_end' and r['step'] == 2 for r in cut
+                             if r['record'] == 'event'))
+        with self.assertRaises(ValueError):
+            until_detection(records, 'a999999')
+
+    def test_detected_at_the_fault_the_faulty_action_never_runs(self):
+        # Step 1: the planner's detour is detected before the verifier or the world sees it.
+        full, _ = self.faulty_run('detour.jsonl', step=1, role='planner', operator='incorrect',
+                                  seed=0)
+        source, records = self.detected(full, 'detour-detected.jsonl')
+        live = live_house(NoReset, actions_of(records))
+        path = self.recover(source, live, 'recovered.jsonl', 'compensate',
+                            position=len(actions_of(records)))
+        verify(path)
+        summary = summarize(path)
+        self.assertTrue(summary['complete_recovery'])
+        self.assertEqual(summary['world_restores'], [])  # nothing to undo
+        self.assertEqual(actions(path), CLEAN)
+        self.assertEqual(live.executed, CLEAN[1:])  # 'go to microwave 1' never executed
+        # The step's calls before the planner are reused; the planner and after are recomputed.
+        self.assertGreater(summary['reused_calls'], 0)
+
+    def test_corrupted_observation_detected_at_once_is_reobserved(self):
+        full, _ = self.faulty_run('corrupted.jsonl', step=2, role='environment',
+                                  operator='incorrect', seed=1)
+        source, records = self.detected(full, 'corrupted-detected.jsonl')
+        live = live_house(NoReset, actions_of(records))
+        path = self.recover(source, live, 'recovered.jsonl', 'compensate',
+                            position=len(actions_of(records)))
+        verify(path)
+        self.assertEqual(actions(path), CLEAN)
+        (restore,) = summarize(path)['world_restores']
+        # Undo the action that produced the observation, then execute it again.
+        self.assertEqual((restore['mechanism'], restore['environment_actions']), ('compensate', 1))
+        self.assertEqual(live.executed[:2], ['move apple 1 to countertop 1',
+                                             'take apple 1 from countertop 1'])
+        self.assertEqual(live.executed[2:], CLEAN[2:])
+
+    def test_a_lamp_cannot_be_turned_off(self):
+        from agent_recovery.policy import effect
+        self.assertEqual(effect('use desklamp 1'), 'irreversible')
+        self.assertEqual(effect('open fridge 1'), 'compensable')
+
+    def test_compensation_fails_when_an_inverse_ends_the_episode(self):
+        # The apple was in the fridge (not yet hot), taken out and heated. Undoing back to
+        # step 5 skips the heat, so putting the hot apple back completes the task.
+        commands = ['go to countertop 1', 'take apple 1 from countertop 1', 'go to fridge 1',
+                    'open fridge 1', 'move apple 1 to fridge 1', 'take apple 1 from fridge 1',
+                    'heat apple 1 with microwave 1', 'go to countertop 1']
+        house = HotGoalHouse()
+        record = recorded(house, commands)
+        self.assertFalse(any(frame.done for frame in record.frames))
+        trace = Trace(self.root / 'world.jsonl')
+        try:
+            with self.assertRaisesRegex(RestoreFailed, 'ended at the inverse'):
+                RecordedWorld(house, record, trace, 'compensate').materialize(5)
+            self.assertTrue(house.hot and house.apple == 'fridge 1')  # the episode ended
+            # auto falls back to reset, which also undoes the heat.
+            house = HotGoalHouse()
+            record = recorded(house, commands)
+            world = RecordedWorld(house, record, trace, 'auto')
+            world.materialize(5)
+        finally:
+            trace.close()
+        self.assertEqual(world.restores[-1]['mechanism'], 'reset')
+        self.assertFalse(house.hot)
+        self.assertEqual(house.apple, 'fridge 1')
+
+    def test_an_irreversible_result_is_reobserved_by_reset_only(self):
+        house = House()
+        record = recorded(house, ['go to countertop 1', 'take apple 1 from countertop 1',
+                                  'heat apple 1 with microwave 1'])
+        trace = Trace(self.root / 'world.jsonl')
+        try:
+            with self.assertRaisesRegex(RestoreFailed, 'irreversible'):
+                RecordedWorld(house, record, trace, 'compensate').observe(3)
+            house.executed = []
+            world = RecordedWorld(house, record, trace, 'auto')
+            frame = world.observe(3)
+        finally:
+            trace.close()
+        self.assertEqual(frame.text, 'You heat the apple 1 using the microwave 1.')
+        self.assertEqual(world.restores[-1]['mechanism'], 'reset')
+        self.assertEqual(house.executed, list(record.actions))  # replayed after a reset
 
     def test_location_before(self):
         steps = ['go to a 1', 'take x 1 from a 1', 'go to b 1', 'open b 1']

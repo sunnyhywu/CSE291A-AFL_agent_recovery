@@ -8,7 +8,8 @@ from agent_recovery.agents import (
 from agent_recovery.contracts import AgentResult
 from agent_recovery.environment import Frame
 from agent_recovery.injection import FaultSpec, Injector
-from agent_recovery.recovery import faulty_artifact, read_records, recover, summarize
+from agent_recovery.recovery import (MODES, descendants, faulty_artifact, read_records, recover,
+                                     shifted, summarize, verifier_alarm)
 from agent_recovery.trace import Trace
 from verify_trace import verify
 
@@ -94,6 +95,121 @@ class SelectiveRecoveryTests(unittest.TestCase):
             trace.close()
         verify(path, require_success=False)
         return path, won
+
+    def recover_blamed(self, source, name, offset, mode, margin=0):
+        """Recover given the faulty agent's output `offset` steps away instead of the fault."""
+        path = self.root / name
+        trace = Trace(path)
+        try:
+            records = read_records(source)
+            blamed = shifted(records, faulty_artifact(records), offset)
+            won = recover(source, blamed, Workflow(team(), trace, oracle_hints=False),
+                          KitchenEnvironment(), mode=mode, margin=margin)
+        finally:
+            trace.close()
+        verify(path, require_success=False)
+        return path, won
+
+    def test_shifted_names_the_same_agents_output_a_step_away(self):
+        source = self.run_episode('memory.jsonl',
+                                  dict(step=1, role='memory', operator='incorrect', seed=2))
+        records = read_records(source)
+        faulty = faulty_artifact(records)
+        produced = {r['id']: (r['producer'], r['kind'], r['step'])
+                    for r in records if r['record'] == 'artifact'}
+        for offset in (-1, 1):
+            self.assertEqual(produced[shifted(records, faulty, offset)], ('memory', 'memory', 1 + offset))
+        self.assertIsNone(shifted(records, faulty, 2))  # the episode has steps 0 to 2
+        self.assertIn(faulty, descendants(records, shifted(records, faulty, -1)))
+        with self.assertRaisesRegex(ValueError, 'Unknown faulty artifact'):
+            shifted(records, 'a999999', 1)
+
+    def test_a_fault_blamed_one_step_early_is_kept_by_cutoff_and_removed_by_invalidation(self):
+        source = self.run_episode('planner.jsonl',
+                                  dict(step=1, role='planner', operator='incorrect', seed=1))
+        # The step-0 plan recomputes to its recorded output, so every later call gets its
+        # recorded inputs again, the faulty plan's included: cutoff reuses the faulty plan.
+        path, won = self.recover_blamed(source, 'cutoff.jsonl', -1, 'cutoff')
+        self.assertFalse(won)
+        self.assertEqual(actions(path), actions(source))
+        # The faulty plan descends from the step-0 plan, so invalidation recomputes it.
+        path, won = self.recover_blamed(source, 'invalidate.jsonl', -1, 'invalidate')
+        self.assertTrue(won)
+        self.assertEqual(outputs(path), outputs(self.clean))
+
+    def test_a_fault_blamed_one_step_late_stays_in_the_restored_state(self):
+        source = self.run_episode('planner.jsonl',
+                                  dict(step=1, role='planner', operator='incorrect', seed=1))
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                path, won = self.recover_blamed(source, f'{mode}.jsonl', 1, mode)
+                self.assertFalse(won)
+                self.assertEqual(outputs(path), outputs(source))
+                self.assertEqual(actions(path), actions(source))
+
+    def test_a_margin_recomputes_a_fault_blamed_one_step_early_or_late(self):
+        source = self.run_episode('planner.jsonl',
+                                  dict(step=1, role='planner', operator='incorrect', seed=1))
+        for offset in (-1, 0, 1):
+            with self.subTest(offset=offset):
+                path, won = self.recover_blamed(source, f'margin{offset}.jsonl', offset, 'cutoff',
+                                                margin=1)
+                self.assertTrue(won)
+                self.assertEqual(outputs(path), outputs(self.clean))
+
+    def test_a_margin_rolls_back_further_and_recomputes_the_window(self):
+        source = self.run_episode('memory.jsonl',
+                                  dict(step=1, role='memory', operator='incorrect', seed=2))
+        exact = summarize(self.recover_blamed(source, 'exact.jsonl', 0, 'cutoff')[0])
+        margin = summarize(self.recover_blamed(source, 'margin.jsonl', 0, 'cutoff', margin=1)[0])
+        # Rolled back to step 0: its five calls are no longer prefix, and all fifteen calls of
+        # steps 0 to 2 are inside the window, so nothing is reused.
+        self.assertEqual((exact['prefix_calls'], margin['prefix_calls']), (5, 0))
+        self.assertEqual((margin['reused_calls'], margin['recomputed_calls']), (0, 15))
+        self.assertGreater(exact['reused_calls'], 0)
+        trace = Trace(self.root / 'rejected.jsonl')
+        self.addCleanup(trace.close)
+        with self.assertRaisesRegex(ValueError, 'margin'):
+            recover(source, faulty_artifact(read_records(source)),
+                    Workflow(team(), trace, oracle_hints=False), KitchenEnvironment(), margin=-1)
+
+    def test_a_corrupted_observation_blamed_one_step_early_is_replaced_by_the_recorded_original(self):
+        # The recording keeps what the world showed, so rolling back past a corrupted
+        # observation brings the original back, whatever the recovery mode reuses.
+        source = self.run_episode('environment.jsonl',
+                                  dict(step=1, role='environment', operator='incorrect', seed=1))
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                path, won = self.recover_blamed(source, f'{mode}.jsonl', -1, mode)
+                self.assertTrue(won)
+                self.assertEqual(outputs(path), outputs(self.clean))
+
+    def test_a_margin_reads_again_a_corrupted_observation_blamed_one_step_late(self):
+        # Blamed a step late with margin 1, recovery rolls back exactly to the corrupted
+        # observation: the restored state carries it, so the window must read it again.
+        source = self.run_episode('environment.jsonl',
+                                  dict(step=1, role='environment', operator='incorrect', seed=1))
+        path, won = self.recover_blamed(source, 'margin.jsonl', 1, 'cutoff', margin=1)
+        refreshed = [r for r in read_records(path)
+                     if r['record'] == 'event' and r['kind'] == 'observation_refreshed']
+        self.assertEqual([r['artifact_ids'][0] for r in refreshed],
+                         [faulty_artifact(read_records(source))])
+        self.assertTrue(won)
+        self.assertEqual(outputs(path), outputs(self.clean))
+        # The recording stands in for the world: a margin alone restores nothing.
+        self.assertFalse([r for r in read_records(path)
+                          if r['record'] == 'event' and r['kind'].startswith('world_restore')])
+
+    def test_verifier_alarm_is_the_first_rejected_plan(self):
+        def verification(step, approved):
+            return {'record': 'artifact', 'kind': 'verification', 'step': step,
+                    'content': {'approved': approved}}
+        records = [{'record': 'event', 'kind': 'run_start', 'step': 0},
+                   verification(0, True), verification(2, False), verification(1, True),
+                   verification(4, False), {'record': 'artifact', 'kind': 'plan', 'step': 1,
+                                            'content': {'approved': False}}]
+        self.assertEqual(verifier_alarm(records), 2)
+        self.assertIsNone(verifier_alarm(records[:2]))
 
     def test_recovered_outputs_match_the_clean_run_for_every_fault_stage(self):
         faults = {'environment': dict(step=1, role='environment', operator='incorrect', seed=1),

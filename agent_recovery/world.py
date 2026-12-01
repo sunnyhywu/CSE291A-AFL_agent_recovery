@@ -20,9 +20,12 @@ Mechanisms for bringing the world to the state after j recorded actions:
 * `auto`: compensate, and fall back to reset if compensation is impossible or its fingerprint
   does not match.
 
-Layer 5: an action with no inverse (heat, cool, clean, slice) cannot be compensated. It is
-skipped and reported as an irreversible effect, never hidden, and the recovered episode is not
-counted as a complete recovery. A reset undoes it only because this world is a simulator.
+Layer 5: an action with no inverse (heat, cool, clean, slice, and use, since a lamp cannot be
+turned off) cannot be compensated. It is skipped and reported as an irreversible effect, never
+hidden, and the recovered episode is not counted as a complete recovery. A reset undoes it
+only because this world is a simulator. An effect left behind can also make an inverse
+complete the task and end the episode, after which ALFWorld ignores every command; that
+compensation fails, and `auto` falls back to reset.
 
 The fingerprint is the environment's admissible-command list. In ALFWorld it reflects the
 agent's location, what it holds and whether the receptacle in front of it is open. It does not
@@ -142,12 +145,29 @@ class RecordedWorld:
     def step(self, command: str) -> Frame:
         j = self.step_index
         if not self.live:
-            if j < len(self.record.actions) and command == self.record.actions[j]:
+            # A recorded outcome stands in for the real world only for an action the real world
+            # has executed. A world restored by compensation can stop short of the recording
+            # (the fault was detected before the episode ended): once the recovered run reaches
+            # that point on the recorded path, the real world is already in the state it needs.
+            executed = len(self.record.actions) if self.mechanism == 'reset' else self.position
+            if j < executed and command == self.record.actions[j]:
                 self.step_index += 1
                 return self.record.frames[j + 1]
-            self.materialize(j)
+            if self.mechanism != 'reset' and j == self.position:
+                self.live = True
+            else:
+                self.materialize(j)
         self.step_index += 1
         return self.environment.step(command)
+
+    def recorded(self, step: int) -> Frame:
+        """What the world showed after `step` recorded actions. Like `step`, the recording stands
+        in for the world only for actions the real world has executed; otherwise the world is
+        observed again."""
+        executed = len(self.record.actions) if self.mechanism == 'reset' else self.position
+        if self.live or step > executed:
+            return self.observe(step)
+        return self.record.frames[step]
 
     def observe(self, step: int) -> Frame:
         """A fresh observation of the real world after `step` recorded actions, used to replace
@@ -161,8 +181,21 @@ class RecordedWorld:
             frame = self.environment.reset()
             self._log('reset', 0, 0, 1, [], True)
         else:
-            self.materialize(step - 1)
-            frame = self.environment.step(self.record.actions[step - 1])
+            last = self.record.actions[step - 1]
+            if self.mechanism != 'reset' and effect(last) == 'irreversible':
+                # Re-observing executes the last action again, which an irreversible action
+                # does not reproduce (it heats twice, or a lamp already on answers "Nothing
+                # happens."): only a reset brings the world back to before it.
+                reason = f'The result of the irreversible {last!r} can only be re-observed by a reset'
+                kind = 'world_restore_failed' if self.mechanism == 'compensate' else 'world_restore_fallback'
+                self.trace.event(kind, step - 1, mechanism='compensate', reason=reason,
+                                 environment_actions=0)
+                if self.mechanism == 'compensate':
+                    raise RestoreFailed(reason)
+                self._reset_replay(step - 1)
+            else:
+                self.materialize(step - 1)
+            frame = self.environment.step(last)
         self.position, self.live = step, True
         return frame
 
@@ -209,10 +242,22 @@ class RecordedWorld:
             if kind == 'irreversible':
                 irreversible.append(actions[i])
                 continue
-            undo = inverse(actions[i], location_before(actions, i))
+            location = location_before(actions, i)
+            if location is not None and actions[i] == f'go to {location}':
+                # A 'go to' the agent's own location moved nothing, and ALFWorld offers no
+                # command to go where the agent already is.
+                continue
+            undo = inverse(actions[i], location)
             if undo is None or undo not in commands:
                 raise RestoreFailed(f'No admissible inverse for {actions[i]!r} at step {i}', spent)
-            commands, spent = list(self.environment.step(undo).commands), spent + 1
+            frame = self.environment.step(undo)
+            commands, spent = list(frame.commands), spent + 1
+            if frame.done:
+                # With an irreversible effect left behind, an inverse can complete the task (a
+                # heated apple put back in the fridge). ALFWorld then ignores every further
+                # command, so compensation can no longer bring the world back.
+                raise RestoreFailed(f'The episode ended at the inverse of {actions[i]!r} '
+                                    f'at step {i}', spent)
         matched = sorted(commands) == sorted(frames[j].commands)
         self.position = j
         self._log('compensate', j, origin, spent, irreversible, matched,
