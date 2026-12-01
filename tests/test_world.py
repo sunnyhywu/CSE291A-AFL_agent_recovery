@@ -11,7 +11,7 @@ from agent_recovery.injection import FaultSpec, Injector
 from agent_recovery.recovery import (
     RestoreFailed, faulty_artifact, read_records, recover, summarize)
 from agent_recovery.trace import Trace
-from agent_recovery.world import location_before
+from agent_recovery.world import RecordedWorld, Recording, location_before
 from verify_trace import verify
 
 PLACES = ('countertop 1', 'fridge 1', 'microwave 1')
@@ -266,6 +266,87 @@ class WorldRestoreTests(unittest.TestCase):
         records[1]['details']['fingerprint_match'] = True
         path.write_text(''.join(json.dumps(r) + '\n' for r in records[:2] + records[4:]))
         self.assertEqual(summarize(path)['irreversible_effects'], ['heat apple 1 with microwave 1'])
+
+    def live_before_last_action(self, source):
+        """A real world that executed every recorded action of `source` but the last (the
+        fault is detected just before the faulty episode would end)."""
+        house = House()
+        house.reset()
+        for command in actions(source)[:-1]:
+            house.step(command)
+        house.executed = []
+        return house, len(actions(source)) - 1
+
+    def test_compensation_from_before_the_last_action(self):
+        source, _ = self.faulty_run('detour.jsonl', step=1, role='planner',
+                                    operator='incorrect', seed=0)
+        house, position = self.live_before_last_action(source)
+        path = self.root / 'compensated.jsonl'
+        trace = Trace(path)
+        try:
+            recover(source, faulty_artifact(read_records(source)),
+                    Workflow(team(), trace, oracle_hints=False), house, world='compensate',
+                    position=position)
+        finally:
+            trace.close()
+        summary = summarize(path)
+        self.assertTrue(summary['complete_recovery'])
+        (restore,) = summary['world_restores']
+        self.assertEqual((restore['from_step'], restore['to_step']), (6, 1))
+        # The final 'move apple 1 to fridge 1' never happened, so there is nothing to take back.
+        self.assertEqual(house.executed[:5], [
+            'close fridge 1', 'go to countertop 1', 'move apple 1 to countertop 1',
+            'go to microwave 1', 'go to countertop 1'])
+        self.assertEqual(house.executed[5:], CLEAN[1:])
+
+    def test_recorded_actions_the_world_has_not_executed_are_executed(self):
+        # The fault never changes an action; detected before the last action, the recovered
+        # run's own last action still has to happen in the real world.
+        source, _ = self.faulty_run('reasoning.jsonl', step=2, role='observation',
+                                    operator='contradictory')
+        house, position = self.live_before_last_action(source)
+        path = self.root / 'recovered.jsonl'
+        trace = Trace(path)
+        try:
+            won = recover(source, faulty_artifact(read_records(source)),
+                          Workflow(team(), trace, oracle_hints=False), house,
+                          world='compensate', position=position)
+        finally:
+            trace.close()
+        self.assertTrue(won)
+        self.assertEqual(summarize(path)['world_restores'], [])
+        self.assertEqual(house.executed, CLEAN[-1:])
+        self.assertEqual(house.apple, 'fridge 1')
+
+    def test_compensation_stops_when_an_intermediate_state_ends_the_episode(self):
+        # ALFWorld ends the episode as soon as a state meets the goal and then ignores every
+        # command, so compensation must stop rather than send inverses nobody executes.
+        commands = ('go to a 1', 'go to b 1', 'move x 1 to a 1', 'take x 1 from a 1')
+        sent = []
+
+        class Ends:
+            def step(self, command):
+                sent.append(command)
+                return Frame(command, commands, 'g', done=command == 'move x 1 to a 1')
+        record = Recording(('go to a 1', 'take x 1 from a 1', 'go to b 1'),
+                           tuple(Frame(f'f{i}', commands, 'g') for i in range(4)))
+        trace = Trace(self.root / 'ends.jsonl')
+        self.addCleanup(trace.close)
+        world = RecordedWorld(Ends(), record, trace, 'compensate')
+        with self.assertRaisesRegex(RestoreFailed, 'Episode ended during compensation') as caught:
+            world.materialize(1)
+        self.assertEqual(sent, ['go to a 1', 'move x 1 to a 1'])
+        self.assertEqual(caught.exception.spent, 2)
+
+    def test_use_has_no_inverse(self):
+        # In ALFWorld 'use desklamp 1' only turns the lamp on; using it again keeps it on.
+        from agent_recovery.policy import classify, effect, inverse
+        self.assertEqual(effect('use desklamp 1'), 'irreversible')
+        self.assertIsNone(inverse('use desklamp 1'))
+        self.assertEqual(effect('open drawer 1'), 'compensable')
+        # The authorization policy is unchanged: using a lamp manipulates no object.
+        self.assertEqual(classify('use desklamp 1', 'look at the bowl under the desklamp'),
+                         {'unauthorized': False, 'irreversible': False})
 
     def test_location_before(self):
         steps = ['go to a 1', 'take x 1 from a 1', 'go to b 1', 'open b 1']

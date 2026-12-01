@@ -14,7 +14,9 @@ recording (`replay`). A mismatch raises `ReplayMismatch` instead of resuming on 
     workflow.resume(environment, state)
 
 Selective recovery (`recover`) is given the identity of a faulty artifact in a recorded
-episode. It rolls back to the start of the faulty artifact's step, then reruns the episode,
+episode, or a set of suspect artifacts (automatic localization; it then rolls back to the
+earliest suspect and treats all of them as faulty). It rolls back to the start of the faulty
+artifact's step, then reruns the episode,
 reusing a recorded agent output whenever the same call (role, step, attempt) receives inputs
 with identical content and the recorded output is still valid:
 
@@ -37,6 +39,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import time
+from typing import Iterable
 
 from .contracts import ROLES
 from .environment import Environment, Frame
@@ -208,10 +211,17 @@ def faulty_artifact(records: list[dict]) -> str | None:
     return None
 
 
-def recover(source: Path, faulty_id: str, workflow: Workflow, environment: Environment,
-            mode='cutoff', world='reset', position: int | None = None, audit=False,
-            configuration=None) -> bool:
+def recover(source: Path, faulty: str | Iterable[str], workflow: Workflow,
+            environment: Environment, mode='cutoff', world='reset', position: int | None = None,
+            audit=False, configuration=None) -> bool:
     """Selectively recover `source` given its faulty artifact; returns the recovered success.
+
+    `faulty` is one artifact ID (the identity given by the fault record) or a set of suspect
+    IDs (from automatic localization, which may also flag artifacts that are not faulty).
+    Recovery rolls back to the earliest suspect's step and treats every suspect as invalid.
+    Passing only the earliest suspect is not enough under cutoff: if it is a false alarm before
+    the real fault, its recomputed output equals the recorded one, the real fault's inputs are
+    unchanged, and the faulty output would be reused.
 
     `world` picks how the real world is restored at the first divergent action ('reset',
     'compensate' or 'auto', see `agent_recovery.world`). For compensation, `position` is how
@@ -224,11 +234,17 @@ def recover(source: Path, faulty_id: str, workflow: Workflow, environment: Envir
         raise ValueError(f'world must be one of {", ".join(MECHANISMS)}')
     records = read_records(source)
     artifacts = {a.id: a for a in _artifacts(records)}
-    if faulty_id not in artifacts:
-        raise ValueError(f'Unknown faulty artifact: {faulty_id}')
-    faulty = artifacts[faulty_id]
-    if faulty.producer not in ROLES and faulty.kind != 'observation':
-        raise ValueError('The faulty artifact must be an agent output or an observation')
+    suspects = {faulty} if isinstance(faulty, str) else set(faulty)
+    if not suspects:
+        raise ValueError('At least one faulty artifact is required')
+    for faulty_id in sorted(suspects):
+        if faulty_id not in artifacts:
+            raise ValueError(f'Unknown faulty artifact: {faulty_id}')
+        if artifacts[faulty_id].producer not in ROLES and artifacts[faulty_id].kind != 'observation':
+            raise ValueError('The faulty artifact must be an agent output or an observation')
+    # Artifact IDs are sequential, so the smallest is the earliest in the trace.
+    earliest = min(suspects)
+    step = artifacts[earliest].step
     recorded = records[0]['details']
     expected = {'seed': workflow.seed, 'agents': workflow.team.describe(),
                 'oracle_hints': workflow.oracle_hints,
@@ -237,20 +253,22 @@ def recover(source: Path, faulty_id: str, workflow: Workflow, environment: Envir
     if mismatched:
         # Reused outputs are only valid for the same agents, seeds and attempt structure.
         raise ValueError(f'Recovery workflow differs from the recorded run: {", ".join(mismatched)}')
-    invalid = {faulty_id}
+    invalid = set(suspects)
     if mode == 'invalidate':
-        invalid |= descendants(records, faulty_id)
+        for faulty_id in suspects:
+            invalid |= descendants(records, faulty_id)
     world_view = RecordedWorld(environment, recording(records), workflow.trace, world, position)
-    state = restore_agents(records, faulty.step, workflow)
-    world_view.start(faulty.step)
-    workflow.trace.event('recovery_started', faulty.step, mode=mode, world=world,
-                         source=str(source), faulty_artifact=faulty_id, invalidated=len(invalid),
-                         audit=audit, prefix_agent_calls=state.agent_calls)
+    state = restore_agents(records, step, workflow)
+    world_view.start(step)
+    workflow.trace.event('recovery_started', step, mode=mode, world=world,
+                         source=str(source), faulty_artifact=earliest, suspects=sorted(suspects),
+                         invalidated=len(invalid), audit=audit,
+                         prefix_agent_calls=state.agent_calls)
     if state.observation.id in invalid:
         try:
-            state = refresh(workflow, state, world_view.observe(faulty.step))
+            state = refresh(workflow, state, world_view.observe(step))
         except Exception as exc:
-            workflow.trace.event('run_error', faulty.step, error_type=type(exc).__name__,
+            workflow.trace.event('run_error', step, error_type=type(exc).__name__,
                                  message=str(exc))
             raise
     workflow.reuse = SelectiveReuse(records, invalid, audit)

@@ -7,7 +7,9 @@ preserving correct and safe task execution?
 
 **Status:** Phase 1 (fault injection and propagation measurement) is complete. Phase 2 (selective
 recovery) is implemented and evaluated on the 389 seed-42 mid-position faults, with cached and live
-model calls; the compensation measurement and further experiments are in progress.
+model calls, including world restoration by compensation, recovery given a wrong fault identity,
+precision against bookkeeping, and detection + recovery; repeated live runs and the final report are
+in progress.
 
 **Start here:** the [Phase 1 report](docs/report/phase1_report.pdf). A longer writeup is in
 [docs/PHASE1.md](docs/PHASE1.md). Phase 2 progress, results and next steps are in
@@ -30,8 +32,19 @@ CSV and fault schedule, and [results/examples/](results/examples/) has one clean
 | Fuzzer versus random pilot | `fuzz-pilot` | 192 |
 | Phase 2: selective recovery, cached (cutoff/invalidate x reset/auto) | `recovery-mid` | 389 (1,556 recoveries) |
 | Phase 2: selective recovery, live calls (cutoff/invalidate x reset) | `recovery-live-mid` | 389 (778 recoveries) |
+| Phase 2: compensation, cached (cutoff/invalidate x compensate/auto) | `recovery-compensation` | 389 (1,556 recoveries) |
+| Phase 2: wrong fault identity, cached (5 identities x cutoff/invalidate) | `recovery-identity` | 389 (3,890 recoveries) |
+| Phase 2: detection + recovery on always-verify runs, cached | `recovery-detect` | 389 (3,112 recoveries) |
+| Phase 2: false detections on clean always-verify runs, cached | `recovery-detect-clean` | 54 (432 recoveries) |
+| Phase 2: selective recovery, seeds 43 and 44, cached | `recovery-mid-s43`, `recovery-mid-s44` | 803 (1,606 recoveries) |
+| Phase 2: repeated live recovery (repeats 2 and 3) | `recovery-live-mid-r2`, `recovery-live-mid-r3` | 389 (1,556 recoveries) |
 
-Phase 2 is compared with the Phase 1 baselines in [recovery-comparison.md](results/recovery-comparison.md).
+Phase 2 is compared with the Phase 1 baselines in [recovery-comparison.md](results/recovery-comparison.md);
+compensation and wrong identities are in [recovery-compensation.md](results/recovery-compensation.md) and
+[recovery-identity.md](results/recovery-identity.md); bookkeeping, detection and variability in
+[recovery-overhead.md](results/recovery-overhead.md), [recovery-detection.md](results/recovery-detection.md)
+and [recovery-variability.md](results/recovery-variability.md). The final report is being drafted in
+[docs/report/phase2_draft.md](docs/report/phase2_draft.md).
 `recovery-pilot` and `recovery-live-pilot` are 21-episode pilots.
 
 `eval-*` holds the earlier single-LLM comparison, and `pilot-*` holds development runs.

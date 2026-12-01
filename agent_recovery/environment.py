@@ -31,7 +31,12 @@ SPLITS = {'train': 'train', 'valid_seen': 'eval_in_distribution',
 
 class AlfworldEnvironment:
     def __init__(self, config_path: Path, seed=42, max_steps=150, gamefile=None,
-                 task_types=(1,), oracle_hints=True, split='train', game_index=0):
+                 task_types=(1,), oracle_hints=True, split='train', game_index=0,
+                 episode_steps=None):
+        """`episode_steps` is how many commands the simulator accepts before it ends the
+        episode (default `max_steps`). Commands after the end are ignored, so a recovery that
+        undoes actions in the same episode (compensation) needs a larger budget than the
+        workflow's step limit, which still bounds the agents."""
         import numpy as np
         import textworld
         import textworld.gym
@@ -73,7 +78,8 @@ class AlfworldEnvironment:
             extras.append('expert_plan')
         env_id = textworld.gym.register_games(
             [selected], textworld.EnvInfos(won=True, admissible_commands=True, extras=extras),
-            batch_size=1, asynchronous=False, max_episode_steps=max_steps, wrappers=wrappers)
+            batch_size=1, asynchronous=False, max_episode_steps=episode_steps or max_steps,
+            wrappers=wrappers)
         self.env = textworld.gym.make(env_id)
         self.env.seed(seed)
 

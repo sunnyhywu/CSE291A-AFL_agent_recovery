@@ -59,6 +59,14 @@ def outputs(path):
             for r in records if r['record'] == 'event' and r['kind'] == 'agent_call_end'}
 
 
+def call_output(records, role, step, attempt=0):
+    """ID of the artifact a recorded agent call produced."""
+    return next(r['artifact_ids'][0] for r in records
+                if r['record'] == 'event' and r['kind'] == 'agent_call_end'
+                and r['details']['role'] == role and r['step'] == step
+                and r['details']['attempt'] == attempt)
+
+
 def actions(path):
     return [r['content']['command'] for r in read_records(path)
             if r['record'] == 'artifact' and r['kind'] == 'action']
@@ -83,12 +91,13 @@ class SelectiveRecoveryTests(unittest.TestCase):
             self.assertTrue(injector.fired)
         return path
 
-    def recover(self, source, name, mode='cutoff', audit=False, **workflow):
+    def recover(self, source, name, mode='cutoff', audit=False, faulty=None, **workflow):
         path = self.root / name
         trace = Trace(path)
         try:
             workflow = Workflow(team(), trace, oracle_hints=False, **workflow)
-            faulty = faulty_artifact(read_records(source))
+            if faulty is None:
+                faulty = faulty_artifact(read_records(source))
             won = recover(source, faulty, workflow, KitchenEnvironment(), mode=mode, audit=audit)
         finally:
             trace.close()
@@ -191,6 +200,77 @@ class SelectiveRecoveryTests(unittest.TestCase):
         self.assertNotEqual(_signature(observation(f'/Users/a/.cache/alfworld/{game}')),
                             _signature(observation(f'/Users/a/.cache/alfworld/{other}')))
         self.assertNotEqual(_signature(observation(game)), _signature(observation(game, 'x')))
+
+    def test_suspect_set_with_an_earlier_false_alarm_still_repairs_the_fault(self):
+        # An environment fault after the rollback step is not refreshed at the start; the
+        # recovered run must still receive the world's real observation when it gets there.
+        faults = {'memory': dict(step=1, role='memory', operator='incorrect', seed=2),
+                  'environment': dict(step=1, role='environment', operator='incorrect', seed=1)}
+        for stage, fault in faults.items():
+            source = self.run_episode(f'{stage}.jsonl', fault)
+            records = read_records(source)
+            false_alarm = call_output(records, 'observation', 0)  # clean, flagged by mistake
+            suspects = {false_alarm, faulty_artifact(records)}
+            for mode in ('cutoff', 'invalidate'):
+                with self.subTest(stage=stage, mode=mode):
+                    path, won = self.recover(source, f'{stage}-suspects-{mode}.jsonl', mode,
+                                             faulty=suspects)
+                    self.assertTrue(won)
+                    self.assertEqual(outputs(path), outputs(self.clean))
+                    started = next(r for r in read_records(path)
+                                   if r.get('kind') == 'recovery_started')
+                    self.assertEqual(started['step'], 0)  # the earliest suspect's step
+                    self.assertEqual(started['details']['suspects'], sorted(suspects))
+
+    def test_cutoff_from_an_earlier_false_alarm_alone_reuses_the_fault(self):
+        # Why recovery takes the whole suspect set: rolling back to a false alarm before the
+        # real fault recomputes an identical output, so the faulty call's inputs are unchanged.
+        source = self.run_episode('memory.jsonl',
+                                  dict(step=1, role='memory', operator='incorrect', seed=2))
+        records = read_records(source)
+        faulty = faulty_artifact(records)
+        path, _ = self.recover(source, 'early.jsonl', 'cutoff',
+                               faulty=call_output(records, 'observation', 0))
+        self.assertNotEqual(outputs(path), outputs(self.clean))
+        reused = [r['details'].get('reused_from') for r in read_records(path)
+                  if r.get('kind') == 'agent_call_end']
+        self.assertIn(faulty, reused)
+
+    def test_stress_identities_relative_to_the_fault(self):
+        from experiments.run_recovery import identify
+
+        def described(records, artifact_id):
+            a = next(r for r in records if r.get('id') == artifact_id)
+            return a['producer'], a['step']
+        records = read_records(self.run_episode(
+            'memory.jsonl', dict(step=1, role='memory', operator='incorrect', seed=2)))
+        faulty = faulty_artifact(records)
+        self.assertEqual(identify(records, 'exact'), faulty)
+        self.assertEqual(described(records, identify(records, 'early')), ('memory', 0))
+        self.assertEqual(described(records, identify(records, 'late')), ('memory', 2))
+        self.assertEqual(described(records, identify(records, 'consumer')), ('planner', 1))
+        self.assertEqual(identify(records, 'suspects'), [identify(records, 'early'), faulty])
+        # An environment fault's consumer is the observation agent reading the bad observation.
+        records = read_records(self.run_episode(
+            'environment.jsonl', dict(step=1, role='environment', operator='incorrect', seed=1)))
+        self.assertEqual(described(records, identify(records, 'consumer')), ('observation', 1))
+        self.assertEqual(described(records, identify(records, 'late')), ('environment', 2))
+        # No step after the last one: the identity does not exist and the run is skipped.
+        records = read_records(self.run_episode(
+            'last.jsonl', dict(step=2, role='memory', operator='incorrect', seed=2)))
+        self.assertIsNone(identify(records, 'late'))
+
+    def test_recovery_rejects_an_empty_or_unknown_suspect_set(self):
+        source = self.run_episode('memory.jsonl',
+                                  dict(step=1, role='memory', operator='incorrect', seed=2))
+        records = read_records(source)
+        trace = Trace(self.root / 'rejected.jsonl')
+        self.addCleanup(trace.close)
+        workflow = Workflow(team(), trace, oracle_hints=False)
+        with self.assertRaisesRegex(ValueError, 'At least one'):
+            recover(source, set(), workflow, KitchenEnvironment())
+        with self.assertRaisesRegex(ValueError, 'Unknown faulty artifact'):
+            recover(source, {faulty_artifact(records), 'a999999'}, workflow, KitchenEnvironment())
 
     def test_recovery_rejects_an_incompatible_workflow_or_artifact(self):
         source = self.run_episode('memory.jsonl',

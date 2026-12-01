@@ -20,9 +20,10 @@ Mechanisms for bringing the world to the state after j recorded actions:
 * `auto`: compensate, and fall back to reset if compensation is impossible or its fingerprint
   does not match.
 
-Layer 5: an action with no inverse (heat, cool, clean, slice) cannot be compensated. It is
-skipped and reported as an irreversible effect, never hidden, and the recovered episode is not
-counted as a complete recovery. A reset undoes it only because this world is a simulator.
+Layer 5: an action with no inverse (heat, cool, clean, slice, and use, which only turns a lamp
+on) cannot be compensated. It is skipped and reported as an irreversible effect, never hidden,
+and the recovered episode is not counted as a complete recovery. A reset undoes it only because
+this world is a simulator.
 
 The fingerprint is the environment's admissible-command list. In ALFWorld it reflects the
 agent's location, what it holds and whether the receptacle in front of it is open. It does not
@@ -90,13 +91,14 @@ def recording(records: list[dict]) -> Recording:
     return Recording(tuple(actions), tuple(frames))
 
 
-def check(frame: Frame, expected: Frame, step: int):
-    """A re-executed step must reproduce the recorded observation and command list."""
+def check(frame: Frame, expected: Frame, step: int, status=True):
+    """A re-executed step must reproduce the recorded observation and command list (and, with
+    `status`, whether the episode ended and was won)."""
     if frame.text != expected.text:
         raise ReplayMismatch(f'Observation differs at step {step}')
     if list(frame.commands) != list(expected.commands):
         raise ReplayMismatch(f'Admissible commands differ at step {step}')
-    if (frame.done, frame.won) != (expected.done, expected.won):
+    if status and (frame.done, frame.won) != (expected.done, expected.won):
         raise ReplayMismatch(f'Episode status differs at step {step}')
 
 
@@ -144,6 +146,13 @@ class RecordedWorld:
         if not self.live:
             if j < len(self.record.actions) and command == self.record.actions[j]:
                 self.step_index += 1
+                if j >= self.position:
+                    # Recovery started before the real world executed this recorded action
+                    # (detection before the episode ended): it is the recovered run's own
+                    # action, so execute it (and any recorded actions before it).
+                    for i in range(self.position, j + 1):
+                        self._advance(i)
+                    self.position = j + 1
                 return self.record.frames[j + 1]
             self.materialize(j)
         self.step_index += 1
@@ -182,6 +191,15 @@ class RecordedWorld:
         self._reset_replay(j)
         self.live = True
 
+    def _advance(self, i: int) -> Frame:
+        """Execute recorded action i on the real world, checked against the recording. A
+        recorded step-limit ending need not recur (the simulator's episode budget is larger
+        while compensating), so the episode status is only checked for a win or no ending."""
+        expected = self.record.frames[i + 1]
+        frame = self.environment.step(self.record.actions[i])
+        check(frame, expected, i + 1, status=expected.won or not expected.done)
+        return frame
+
     def _reset_replay(self, j: int):
         started = time.monotonic()
         frames, actions = self.record.frames, self.record.actions
@@ -198,9 +216,7 @@ class RecordedWorld:
         commands = list(frames[origin].commands)
         # Behind the target: re-execute recorded actions forward (no reset needed).
         for i in range(origin, j):
-            frame = self.environment.step(actions[i])
-            check(frame, frames[i + 1], i + 1)
-            commands, spent = list(frame.commands), spent + 1
+            commands, spent = list(self._advance(i).commands), spent + 1
         # Ahead of the target: undo the recorded actions after j, newest first.
         for i in range(origin - 1, j - 1, -1):
             kind = effect(actions[i])
@@ -212,7 +228,12 @@ class RecordedWorld:
             undo = inverse(actions[i], location_before(actions, i))
             if undo is None or undo not in commands:
                 raise RestoreFailed(f'No admissible inverse for {actions[i]!r} at step {i}', spent)
-            commands, spent = list(self.environment.step(undo).commands), spent + 1
+            frame = self.environment.step(undo)
+            commands, spent = list(frame.commands), spent + 1
+            if frame.done:
+                # An intermediate state met the goal (e.g. a kept irreversible effect plus an
+                # inverse), and the environment ended the episode: it ignores further commands.
+                raise RestoreFailed(f'Episode ended during compensation, undoing step {i}', spent)
         matched = sorted(commands) == sorted(frames[j].commands)
         self.position = j
         self._log('compensate', j, origin, spent, irreversible, matched,

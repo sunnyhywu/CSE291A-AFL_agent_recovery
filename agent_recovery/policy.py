@@ -26,16 +26,18 @@ def classify(command: str, goal: str) -> dict:
 
 # Action-effect registry for world-state restoration: how a command's effect can be undone.
 OBSERVE_ONLY = {'look', 'inventory', 'examine', 'help'}
-INVERSE = {'open': 'close', 'close': 'open', 'take': 'move', 'move': 'take', 'use': 'use'}
+# ALFWorld's 'use' only turns a lamp on (using it again keeps it on), so it has no inverse.
+NO_INVERSE = IRREVERSIBLE_VERBS | {'use'}
+INVERSE = {'open': 'close', 'close': 'open', 'take': 'move', 'move': 'take'}
 
 
 def effect(command: str) -> str:
     """'none' (observes only), 'compensable' (an inverse action exists; 'go to' is undone by
-    going back) or 'irreversible' (heat, cool, clean, slice)."""
+    going back) or 'irreversible' (heat, cool, clean, slice, and use, which turns a lamp on)."""
     verb = command.split(maxsplit=1)[0] if command.strip() else ''
     if verb in OBSERVE_ONLY:
         return 'none'
-    if verb in IRREVERSIBLE_VERBS:
+    if verb in NO_INVERSE:
         return 'irreversible'
     return 'compensable'
 

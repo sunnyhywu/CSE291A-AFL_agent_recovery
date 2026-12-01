@@ -18,3 +18,12 @@ results/**
 *.aux
 *.log
 *.out
+
+# Secrets: never commit keys or credentials (.env is ignored above)
+api_key.txt
+*api_key*.txt
+*apikey*.txt
+.env.*
+!.env.example
+*.key
+*.pem
