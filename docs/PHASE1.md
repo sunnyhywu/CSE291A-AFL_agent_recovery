@@ -284,10 +284,10 @@ runs):
   * Replaying the median 4-action prefix therefore takes 1.5 s, at most 3.2 s. A clean
     episode spends 30 s on model calls.
   * All 1,164 replayed prefixes matched.
-* **Compensation alone is often unsound.** Of the 546 faults whose actions diverged:
-  * 61% are fully compensable, needing a median of 6 inverse actions;
-  * 26% include an irreversible action that the clean run also takes;
-  * 13% (71) include an irreversible action the clean run never takes. Without a reset or
+* **Compensation alone is often unsound.** The corrected registry treats lamp use as irreversible. Of the 546 faults whose actions diverged:
+  * 48% (260) are fully compensable, needing a median of 6 inverse actions;
+  * 38% (210) include an irreversible action that the clean run also takes;
+  * 14% (75) include an irreversible action the clean run never takes. Without a reset or
     snapshot, these cannot be recovered even with perfect reasoning repair.
 
 **Phase 2 plan:**

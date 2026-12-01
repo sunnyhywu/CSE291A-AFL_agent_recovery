@@ -53,7 +53,7 @@ def fallback_reasons(trace: Path) -> list[str]:
             match = re.match(r"No admissible inverse for '(\w+)", reason)
             if match:
                 reasons.append(f'no admissible inverse for a `{match.group(1)}`')
-            elif reason.startswith('The episode ended at the inverse'):
+            elif reason.startswith(('The episode ended at the inverse', 'Episode ended during compensation')):
                 reasons.append('an inverse completed the task, with an irreversible effect left '
                                'behind, and ALFWorld then ignored every command')
             elif 'can only be re-observed by a reset' in reason:

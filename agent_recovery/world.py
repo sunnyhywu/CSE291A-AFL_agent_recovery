@@ -256,7 +256,7 @@ class RecordedWorld:
                 # With an irreversible effect left behind, an inverse can complete the task (a
                 # heated apple put back in the fridge). ALFWorld then ignores every further
                 # command, so compensation can no longer bring the world back.
-                raise RestoreFailed(f'The episode ended at the inverse of {actions[i]!r} '
+                raise RestoreFailed(f'Episode ended during compensation: rollout ended at the inverse of {actions[i]!r} '
                                     f'at step {i}', spent)
         matched = sorted(commands) == sorted(frames[j].commands)
         self.position = j
