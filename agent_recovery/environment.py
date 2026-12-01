@@ -32,11 +32,14 @@ SPLITS = {'train': 'train', 'valid_seen': 'eval_in_distribution',
 class AlfworldEnvironment:
     def __init__(self, config_path: Path, seed=42, max_steps=150, gamefile=None,
                  task_types=(1,), oracle_hints=True, split='train', game_index=0,
-                 episode_steps=None):
+                 episode_steps=None, facts=False):
         """`episode_steps` is how many commands the simulator accepts before it ends the
         episode (default `max_steps`). Commands after the end are ignored, so a recovery that
         undoes actions in the same episode (compensation) needs a larger budget than the
-        workflow's step limit, which still bounds the agents."""
+        workflow's step limit, which still bounds the agents.
+
+        With `facts`, the simulator also reports its world state as PDDL facts (`facts()`),
+        which agents never see; experiments use it to change the world and check the result."""
         import numpy as np
         import textworld
         import textworld.gym
@@ -77,11 +80,13 @@ class AlfworldEnvironment:
             wrappers.append(AlfredExpert)
             extras.append('expert_plan')
         env_id = textworld.gym.register_games(
-            [selected], textworld.EnvInfos(won=True, admissible_commands=True, extras=extras),
+            [selected], textworld.EnvInfos(won=True, admissible_commands=True, facts=facts,
+                                           extras=extras),
             batch_size=1, asynchronous=False, max_episode_steps=episode_steps or max_steps,
             wrappers=wrappers)
         self.env = textworld.gym.make(env_id)
         self.env.seed(seed)
+        self.last_facts: list[str] | None = None
 
     def describe(self):
         return {'backend': 'alfworld', 'alfworld_version': version('alfworld'),
@@ -89,7 +94,16 @@ class AlfworldEnvironment:
                 'split': self.split, 'game_index': self.game_index, 'oracle_hints': self.oracle_hints,
                 'python_hash_seed': os.environ.get('PYTHONHASHSEED', 'unset')}
 
+    def facts(self) -> list[str]:
+        """The world state after the last reset or step, e.g. 'inreceptacle(apple 1: object,
+        countertop 1: receptacle)'; requires `facts=True`."""
+        if self.last_facts is None:
+            raise RuntimeError('Create the environment with facts=True to read world facts')
+        return list(self.last_facts)
+
     def _frame(self, obs, info, score=0.0, done=False):
+        if 'facts' in info:
+            self.last_facts = sorted(str(f) for f in info['facts'][0])
         return Frame(text=str(obs[0]), commands=tuple(info['admissible_commands'][0]),
                      gamefile=str(info['extra.gamefile'][0]), score=float(score),
                      done=bool(done), won=bool(info.get('won', [False])[0]),
