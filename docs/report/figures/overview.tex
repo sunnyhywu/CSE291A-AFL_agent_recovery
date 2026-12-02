@@ -1,0 +1,36 @@
+% Figure 1 of final.tex: the dependency graph and the two recovery modes (TikZ).
+% Colors cutoffblue, invorange and faultred are defined in the preamble of final.tex.
+\begin{tikzpicture}[x=1.5cm,y=0.56cm,>={Stealth[length=1.4mm]},
+  box/.style={draw=black!55,rounded corners=1.5pt,minimum width=0.8cm,minimum height=0.36cm,
+              inner sep=1pt,font=\scriptsize},
+  world/.style={box,fill=black!7,draw=black!35},
+  both/.style={box,fill=cutoffblue,draw=cutoffblue,text=white},
+  inv/.style={box,fill=invorange,draw=black!40},
+  keep/.style={box,fill=white},
+  dep/.style={->,draw=black!45,line width=0.4pt}]
+\foreach \y/\t in {3/Environment,2/Observation agent,1/Memory agent,0/Planner}
+  \node[anchor=east,font=\scriptsize,text=black!75] at (0.5,\y) {\t};
+\foreach \i/\t in {1/k,2/k{+}1,3/k{+}2}
+  \node[font=\scriptsize,text=black!75] at (\i,3.85) {step $\t$};
+\node[world] (o1) at (1,3) {$o_k$};  \node[world] (o2) at (2,3) {$o_{k+1}$};
+\node[world] (o3) at (3,3) {$o_{k+2}$};
+\node[keep] (f1) at (1,2) {$f_k$};   \node[inv] (f2) at (2,2) {$f_{k+1}$};
+\node[inv] (f3) at (3,2) {$f_{k+2}$};
+\node[both,draw=faultred,line width=1.3pt] (m1) at (1,1) {$m_k$};
+\node[both] (m2) at (2,1) {$m_{k+1}$}; \node[inv] (m3) at (3,1) {$m_{k+2}$};
+\node[both] (p1) at (1,0) {$p_k$};   \node[inv] (p2) at (2,0) {$p_{k+1}$};
+\node[inv] (p3) at (3,0) {$p_{k+2}$};
+\foreach \i in {1,2,3} {
+  \draw[dep] (o\i) -- (f\i); \draw[dep] (f\i) -- (m\i); \draw[dep] (m\i) -- (p\i);
+  \draw[dep] (f\i.west) to[bend right=40] (p\i.west); }
+\draw[dep] (m1) -- (m2); \draw[dep] (m2) -- (m3);
+\draw[dep] (p1.east) -- (o2.south west); \draw[dep] (p2.east) -- (o3.south west);
+\node[both,minimum width=0.3cm] (l1) at (-0.35,-1.05) {};
+\node[anchor=west,font=\scriptsize] at (l1.east) {recomputed by both modes};
+\node[inv,minimum width=0.3cm] (l2) at (1.75,-1.05) {};
+\node[anchor=west,font=\scriptsize] at (l2.east) {by invalidate only};
+\node[keep,minimum width=0.3cm] (l3) at (-0.35,-1.75) {};
+\node[anchor=west,font=\scriptsize] at (l3.east) {reused by both modes};
+\node[keep,draw=faultred,line width=1.3pt,minimum width=0.3cm] (l0) at (1.75,-1.75) {};
+\node[anchor=west,font=\scriptsize] at (l0.east) {faulty result};
+\end{tikzpicture}
