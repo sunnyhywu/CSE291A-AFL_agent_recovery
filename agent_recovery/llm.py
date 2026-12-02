@@ -35,11 +35,22 @@ def load_env(path: Path = ROOT / '.env'):
 def make_client(timeout: float):
     from openai import OpenAI
     load_env()
+    # OPENAI_API_KEY_FILE names a file holding only the key, relative to the repository root
+    # (e.g. a git-ignored api_key.txt), so the key need not be copied into .env.
+    key_file = os.environ.get('OPENAI_API_KEY_FILE')
+    if key_file and not os.environ.get('OPENAI_API_KEY'):
+        key = (ROOT / Path(key_file).expanduser()).read_text().strip()
+        if key:
+            os.environ['OPENAI_API_KEY'] = key
     missing = [name for name in ('OPENAI_API_KEY', 'OPENAI_BASE_URL') if not os.environ.get(name)]
     if missing:
         raise RuntimeError(f'Set {", ".join(missing)} in the environment or in {ROOT / ".env"}')
     return OpenAI(api_key=os.environ['OPENAI_API_KEY'], base_url=os.environ['OPENAI_BASE_URL'],
                   timeout=timeout, max_retries=0)
+
+
+class CacheMiss(RuntimeError):
+    """A request had no cached response while LLM_CACHE_ONLY forbids live calls."""
 
 
 class CachedChat:
@@ -72,6 +83,9 @@ class CachedChat:
         hit = path.exists()
         if hit:
             record = json.loads(path.read_text())
+        elif os.environ.get('LLM_CACHE_ONLY'):
+            # Cached experiments must cost nothing: a miss is an error, never an API call.
+            raise CacheMiss(f'No cached response for {key[:12]} (LLM_CACHE_ONLY is set)')
         else:
             record = self._call(request)
             path.parent.mkdir(parents=True, exist_ok=True)

@@ -1,7 +1,9 @@
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from agent_recovery import AgentRequest
 from datetime import datetime, timezone
@@ -63,6 +65,17 @@ class LLMTests(unittest.TestCase):
         self.assertEqual(first_metrics['input_tokens'], second_metrics['input_tokens'])
         chat.complete(messages, seed=2)
         self.assertEqual(len(client.chat.completions.requests), 2)
+
+    def test_cache_only_raises_on_a_miss_without_calling_the_api(self):
+        client = fake_client('{"action": "look"}')
+        chat = CachedChat('m', cache_dir=self.cache, client=client)
+        messages = [{'role': 'user', 'content': 'hi'}]
+        chat.complete(messages, seed=1)
+        with mock.patch.dict(os.environ, {'LLM_CACHE_ONLY': '1'}):
+            self.assertEqual(chat.complete(messages, seed=1)[1]['cache_hit'], 1)
+            with self.assertRaises(llm.CacheMiss):
+                chat.complete(messages, seed=2)
+        self.assertEqual(len(client.chat.completions.requests), 1)
 
     def test_parse_maps_case_and_falls_back_without_inventing(self):
         allowed = ['look', 'take apple 1 from countertop 1']
