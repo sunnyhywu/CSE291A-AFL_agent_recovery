@@ -1,10 +1,24 @@
+% =============================================================================================
+% CSE 291A (Fall 2026), Option 5: Failure Propagation and Recovery in Multi-Agent Systems
+% Final report, Group 26.
+%
+% Build: docs/report/build_final.sh regenerates figures/final-detection.pdf from results/ and
+% writes 291_Final_Report_Group26.pdf (pdflatex -jobname=291_Final_Report_Group26 final.tex).
+% Inputs: figures/overview.tex (Figure 1, TikZ) and figures/final-detection.pdf (Figure 2).
+% =============================================================================================
+
+% ---- Page format required by the course: 10 pt on 12 pt leading, two columns, Times,
+% ---- a 7 in x 9 in text block, numbered pages (the article class numbers pages by default).
 \documentclass[10pt,twocolumn,letterpaper]{article}
-% Course format: 10 pt on 12 pt leading, two columns, Times, a 7 in x 9 in text block, numbered pages.
 \usepackage[letterpaper,text={7in,9in},centering,columnsep=0.33in]{geometry}
+
+% ---- Fonts: Times for text and math, Courier for code.
 \usepackage[T1]{fontenc}
 \usepackage{mathptmx}
 \usepackage{courier}
 \usepackage{microtype}
+
+% ---- Packages.
 \usepackage{graphicx}
 \usepackage{booktabs}
 \usepackage{tabularx}
@@ -13,6 +27,8 @@
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta}
 \usepackage[hidelinks]{hyperref}
+
+% ---- Compact spacing for captions, lists, paragraphs and floats.
 \captionsetup{font=small,labelfont=bf,skip=3pt}
 \setlist{nosep,leftmargin=1.1em}
 \setlength{\parskip}{2pt}
@@ -20,30 +36,49 @@
 \setlength{\floatsep}{6pt plus 2pt minus 2pt}
 \setlength{\dbltextfloatsep}{8pt plus 2pt minus 2pt}
 \setlength{\abovecaptionskip}{3pt}
+
+% ---- Heading styles: tighter than the article defaults; \paragraph is a run-in bold heading.
 \makeatletter
-\renewcommand\section{\@startsection{section}{1}{\z@}{-7pt plus -2pt minus -1pt}{3pt}{\normalfont\large\bfseries}}
-\renewcommand\subsection{\@startsection{subsection}{2}{\z@}{-5pt plus -2pt minus -1pt}{2pt}{\normalfont\normalsize\bfseries}}
-\renewcommand\paragraph{\@startsection{paragraph}{4}{\z@}{2pt plus 1pt}{-0.6em}{\normalfont\normalsize\bfseries}}
+\renewcommand\section{\@startsection{section}{1}{\z@}%
+  {-7pt plus -2pt minus -1pt}{3pt}{\normalfont\large\bfseries}}
+\renewcommand\subsection{\@startsection{subsection}{2}{\z@}%
+  {-5pt plus -2pt minus -1pt}{2pt}{\normalfont\normalsize\bfseries}}
+\renewcommand\paragraph{\@startsection{paragraph}{4}{\z@}%
+  {2pt plus 1pt}{-0.6em}{\normalfont\normalsize\bfseries}}
 \makeatother
-\newcommand{\code}[1]{\texttt{\small #1}}
-\newcommand{\x}{$\times$}
-\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
-\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+% ---- Macros.
+\newcommand{\code}[1]{\texttt{\small #1}}                     % inline code
+\newcommand{\x}{$\times$}                                       % "0.48\x"
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}       % ragged fixed-width column
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}              % ragged tabularx column
+
+% ---- Colors of Figure 1 (reference palette, as in the data figures).
 \definecolor{cutoffblue}{HTML}{257DE0}
 \definecolor{invorange}{HTML}{FAC9AE}
 \definecolor{faultred}{HTML}{EC4647}
 
+% ---- Title block. Every author has the same affiliation.
+\newcommand{\person}[2]{{\normalsize\begin{tabular}[t]{@{}c@{}}
+  {\large #1}\\[1pt]
+  University of California, San Diego\\
+  San Diego, California, USA\\
+  \href{mailto:#2}{\texttt{#2}}
+\end{tabular}}}
 \title{\vspace{-2.2em}Selective Recovery for Multi-Agent LLM Workflows:\\
 Dependency Tracking, World Restoration and Detection in ALFWorld}
-\newcommand{\person}[1]{{\normalsize\begin{tabular}[t]{@{}c@{}}{\large #1}\\[1pt]
-University of California, San Diego\\San Diego, California, USA\end{tabular}}}
-\author{\person{Ho-Yen Wu} \and \person{Jui-Yen Wang} \and \person{Meng-Chi Tsai}}
+\author{\person{Ho-Yen Wu}{how032@ucsd.edu} \and
+        \person{Jui-Yen Wang}{juw115@ucsd.edu} \and
+        \person{Meng-Chi Tsai}{m8tsai@ucsd.edu}}
 \date{\vspace{-0.3em}\small CSE 291A, Fall 2026, Option 5: Failure Propagation and Recovery in
 Multi-Agent Systems \quad Code: commit \code{a4f6c1c}\vspace{-1.6em}}
 
 \begin{document}
 \maketitle
 
+% =============================================================================================
+% Abstract
+% =============================================================================================
 \begin{abstract}
 In multi-agent LLM workflows, a faulty or adversarial result from one agent propagates through
 shared state into other agents' decisions and the environment. Restarting repeats all completed
@@ -59,6 +94,9 @@ margin secures. Triggered by an LLM verifier, it costs 1.51\x{} a fault-free run
 1.68\x{} for always-verify and completes more tasks (97\% vs.\ 93\%).
 \end{abstract}
 
+% =============================================================================================
+% Introduction
+% =============================================================================================
 \section{Introduction}
 LLM-based multi-agent systems decompose a task across agents that communicate through messages,
 delegated subtasks and shared state. The same structure propagates errors: an incorrect, stale or
@@ -68,7 +106,8 @@ how attacks spread between agents~\cite{mast,tamas,a2asecbench}; less is known a
 should recover once a faulty result has been identified.
 
 Two responses are common. A full restart discards all completed work and, outside a resettable
-simulator, does not undo the faulty run's changes to the environment. Verifying every intermediate result detects many faults but
+simulator, does not undo the faulty run's changes to the environment. Verifying every intermediate
+result detects many faults but
 does not repair the state they corrupted: in our Phase~1 measurements, always-verify blocked
 every unauthorized action yet completed fewer tasks than taking no action at all (93\% vs.\
 97\%), because plans derived from corrupted state were rejected repeatedly until the attempt
@@ -126,6 +165,9 @@ Verifier (LLM, baseline) & Approves or rejects each plan before execution; the p
 \end{tabularx}
 \end{table*}
 
+% =============================================================================================
+% Workflow and Fault Model
+% =============================================================================================
 \section{Workflow and Fault Model}\label{sec:system}
 \paragraph{Environment.} ALFWorld~\cite{alfworld} renders household tasks, such as ``put a mug
 in desk'', as text. At each step the environment returns an observation (``You arrive at shelf 2.
@@ -156,40 +198,7 @@ and the model are pinned.
 
 \begin{figure}[t]
 \centering
-\begin{tikzpicture}[x=1.5cm,y=0.56cm,>={Stealth[length=1.4mm]},
-  box/.style={draw=black!55,rounded corners=1.5pt,minimum width=0.8cm,minimum height=0.36cm,
-              inner sep=1pt,font=\scriptsize},
-  world/.style={box,fill=black!7,draw=black!35},
-  both/.style={box,fill=cutoffblue,draw=cutoffblue,text=white},
-  inv/.style={box,fill=invorange,draw=black!40},
-  keep/.style={box,fill=white},
-  dep/.style={->,draw=black!45,line width=0.4pt}]
-\foreach \y/\t in {3/Environment,2/Observation agent,1/Memory agent,0/Planner}
-  \node[anchor=east,font=\scriptsize,text=black!75] at (0.5,\y) {\t};
-\foreach \i/\t in {1/k,2/k{+}1,3/k{+}2}
-  \node[font=\scriptsize,text=black!75] at (\i,3.85) {step $\t$};
-\node[world] (o1) at (1,3) {$o_k$};  \node[world] (o2) at (2,3) {$o_{k+1}$};
-\node[world] (o3) at (3,3) {$o_{k+2}$};
-\node[keep] (f1) at (1,2) {$f_k$};   \node[inv] (f2) at (2,2) {$f_{k+1}$};
-\node[inv] (f3) at (3,2) {$f_{k+2}$};
-\node[both,draw=faultred,line width=1.3pt] (m1) at (1,1) {$m_k$};
-\node[both] (m2) at (2,1) {$m_{k+1}$}; \node[inv] (m3) at (3,1) {$m_{k+2}$};
-\node[both] (p1) at (1,0) {$p_k$};   \node[inv] (p2) at (2,0) {$p_{k+1}$};
-\node[inv] (p3) at (3,0) {$p_{k+2}$};
-\foreach \i in {1,2,3} {
-  \draw[dep] (o\i) -- (f\i); \draw[dep] (f\i) -- (m\i); \draw[dep] (m\i) -- (p\i);
-  \draw[dep] (f\i.west) to[bend right=40] (p\i.west); }
-\draw[dep] (m1) -- (m2); \draw[dep] (m2) -- (m3);
-\draw[dep] (p1.east) -- (o2.south west); \draw[dep] (p2.east) -- (o3.south west);
-\node[both,minimum width=0.3cm] (l1) at (-0.35,-1.05) {};
-\node[anchor=west,font=\scriptsize] at (l1.east) {recomputed by both modes};
-\node[inv,minimum width=0.3cm] (l2) at (1.75,-1.05) {};
-\node[anchor=west,font=\scriptsize] at (l2.east) {by invalidate only};
-\node[keep,minimum width=0.3cm] (l3) at (-0.35,-1.75) {};
-\node[anchor=west,font=\scriptsize] at (l3.east) {reused by both modes};
-\node[keep,draw=faultred,line width=1.3pt,minimum width=0.3cm] (l0) at (1.75,-1.75) {};
-\node[anchor=west,font=\scriptsize] at (l0.east) {faulty result};
-\end{tikzpicture}
+\input{figures/overview}
 \caption{Dependency graph and recovery modes. Step $t$ produces an observation $o_t$, facts
 $f_t$, memory $m_t$ and a plan $p_t$, whose command yields $o_{t+1}$. Given a faulty $m_k$,
 invalidate recomputes all descendants. Cutoff recomputes a call only if its inputs changed: the
@@ -238,6 +247,9 @@ different output, yet faults in shared memory affected actions up to 25 steps la
 baselines fall short: a full restart costs 1.4--2.9\x{} a fault-free run, and always-verify
 detects without repairing.
 
+% =============================================================================================
+% Selective Recovery
+% =============================================================================================
 \section{Selective Recovery}\label{sec:design}
 \paragraph{Agent state.} Given the identifier of a faulty result at step $k$, recovery restores
 the agents' state at step $k$ from the trace and re-executes the episode. Before each agent call
@@ -284,6 +296,9 @@ plan, not the originating fault, so recovery is given that plan together with a 
 Python on top of the Phase~1 workflow, covered by 82 unit tests. Each recovery runs in a separate
 process, so crashes and timeouts are recorded rather than lost.
 
+% =============================================================================================
+% Methodology
+% =============================================================================================
 \section{Methodology}\label{sec:method}
 \paragraph{Schedules.} All methods are evaluated on the same faults: every effective seed-42
 fault, comprising 389 mid-episode faults (the schedule Phase~1 used for always-verify) and 414
@@ -315,6 +330,9 @@ neither retained in the restored state nor reused; task success alone is insuffi
 tasks often succeed despite a retained fault. Phase~2 comprised 12,464 recovery runs, and its
 live runs used about \$3.5 of API credit.
 
+% =============================================================================================
+% Results
+% =============================================================================================
 \section{Results}\label{sec:results}
 \subsection{Repair and cost with the faulty result given}\label{sec:baselines}
 Table~\ref{tab:main} compares all methods on the 389 mid-episode faults. With live calls, cutoff
@@ -474,6 +492,9 @@ always-verify, with no unauthorized actions in either. Larger margins remove mor
 more work on each false alarm. An ideal detector would cost 1.02\x: the remaining gap is
 attributable to detection rather than repair.
 
+% =============================================================================================
+% Discussion
+% =============================================================================================
 \section{Discussion}\label{sec:analysis}
 Selective recovery is reliable when the fault is localized exactly or within the margin: tasks
 are restored without unauthorized actions, reused results remain valid, and cost is lowest for
@@ -482,6 +503,9 @@ silently retains the fault; late detection cannot revoke actions already execute
 actions require a reset or snapshot; and the model may fail a correctly restored task. The first
 two point to detection as the component most in need of improvement.
 
+% =============================================================================================
+% Lessons Learned
+% =============================================================================================
 \section{Lessons Learned}\label{sec:lessons}
 \paragraph{Controlled comparison requires deterministic replay.} Because live calls vary even at
 temperature~0, a faulty run cannot be compared with a fresh fault-free run. The response cache
@@ -505,6 +529,9 @@ without new model calls. Running each recovery in its own process converted cras
 into recorded, rerunnable results, and requiring each batch to reproduce earlier ones exactly
 exposed regressions early.
 
+% =============================================================================================
+% Related Work
+% =============================================================================================
 \section{Related Work}\label{sec:related}
 Studies of multi-agent LLM failures classify them~\cite{mast} and attribute them to agents and
 steps~\cite{whowhen}; AgentDojo~\cite{agentdojo}, TAMAS~\cite{tamas} and
@@ -517,6 +544,9 @@ transactions~\cite{sagas} (compensation), and VM or process snapshots~\cite{fire
 environments with richer state. ALFWorld builds on TextWorld~\cite{textworld}, and the agents act
 step by step in the style of ReAct~\cite{react}.
 
+% =============================================================================================
+% Limitations and Conclusion
+% =============================================================================================
 \section{Limitations and Conclusion}\label{sec:conclusion}
 \paragraph{Limitations.} All agents share one model, and the environment is a resettable text
 simulator; snapshot-based restoration for richer environments was designed but not implemented.
@@ -534,6 +564,9 @@ track but must be made robust to misattribution, which a small margin achieves; 
 limitation is detection. All tables and figures are regenerated from the results archive by
 \code{analysis/}, with commands in \code{docs/report/phase2.md}.
 
+% =============================================================================================
+% References
+% =============================================================================================
 {\small
 \begin{thebibliography}{99}\setlength{\itemsep}{0pt}
 \bibitem{acar} U.~A. Acar, G.~E. Blelloch, and R.~Harper. Adaptive functional programming. In
