@@ -8,7 +8,7 @@ preserving correct and safe task execution?
 **Status:** Phase 1 (fault injection and propagation measurement) is complete. Phase 2 (selective
 recovery) is implemented and evaluated on the 389 seed-42 mid-position faults, with cached and live
 model calls, including compensation, misidentified faults, a safety margin and recovery triggered
-by the LLM verifier. Experiments also cover suspect sets, clean false alarms, fault positions,
+by the LLM verifier. Experiments also cover suspect sets, clean false alarms, every early- and late-position fault,
 additional schedules and live repeats. The final report is in progress.
 
 **Start here:** the [Phase 1 report](docs/report/phase1_report.pdf). A longer writeup is in
@@ -38,7 +38,8 @@ CSV and fault schedule, and [results/examples/](results/examples/) has one clean
 | Phase 2: cutoff with a safety margin of 1 or 2 steps | `recovery-margin-mid` | 389 (2,334 recoveries) |
 | Phase 2: recovery triggered by the LLM verifier (margin 0/1/2/4) | `recovery-detected-mid` | 389 (1,556 runs, 844 recoveries) |
 | Phase 2: live repeats (cutoff/invalidate x reset x 3) | `recovery-live-repeat` | 49 (294 recoveries) |
-| Phase 2: early and late fault positions (cutoff/invalidate) | `recovery-positions` | 773 (1,546 recoveries) |
+| Phase 2: early and late positions, cached (cutoff/invalidate x reset) | `recovery-positions` | 773 (1,546 recoveries) |
+| Phase 2: early and late positions, detected at the fault (cutoff, auto) | `recovery-at-fault-positions` | 773 (773 recoveries) |
 | Phase 2: compensation, cached (cutoff/invalidate x compensate/auto) | `recovery-compensation` | 389 (1,556 recoveries) |
 | Phase 2: wrong fault identity, cached (5 identities x cutoff/invalidate) | `recovery-identity` | 389 (3,890 recoveries) |
 | Phase 2: detection + recovery on always-verify runs, cached | `recovery-detect` | 389 (3,112 recoveries) |
