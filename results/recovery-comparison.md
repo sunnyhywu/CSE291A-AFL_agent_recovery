@@ -14,6 +14,7 @@ Identical schedule: 389 fired seed-42 mid-position faults (17 games). Tokens fro
 | Selective, cutoff (live) | 1.76× [1.66, 1.88] | 389/389 | 154 |
 | Selective, invalidate (cached) | 1.81× [1.73, 1.91] | 389/389 | 154 |
 | Selective, cutoff (cached) | 1.75× [1.66, 1.85] | 389/389 | 154 |
+| Selective, detected at the fault (cached) | 1.02× [1.02, 1.03] | 389/389 | 0 |
 
 ## Accidental (n=287)
 
@@ -27,6 +28,7 @@ Identical schedule: 389 fired seed-42 mid-position faults (17 games). Tokens fro
 | Selective, cutoff (live) | 1.51× [1.44, 1.61] | 287/287 | 3 |
 | Selective, invalidate (cached) | 1.59× [1.53, 1.68] | 287/287 | 3 |
 | Selective, cutoff (cached) | 1.50× [1.44, 1.59] | 287/287 | 3 |
+| Selective, detected at the fault (cached) | 1.02× [1.02, 1.03] | 287/287 | 0 |
 
 ## Adversarial (n=102)
 
@@ -40,6 +42,7 @@ Identical schedule: 389 fired seed-42 mid-position faults (17 games). Tokens fro
 | Selective, cutoff (live) | 2.47× [2.21, 2.75] | 102/102 | 151 |
 | Selective, invalidate (cached) | 2.45× [2.21, 2.71] | 102/102 | 151 |
 | Selective, cutoff (cached) | 2.44× [2.20, 2.71] | 102/102 | 151 |
+| Selective, detected at the fault (cached) | 1.03× [1.02, 1.03] | 102/102 | 0 |
 
 ## Work after detection only (detected at end)
 
@@ -53,10 +56,22 @@ Tokens spent once the fault is known, relative to the clean episode a full resta
 | memory | 119 | 1.00× | 0.55× [0.50, 0.60] | 0.49× [0.46, 0.54] |
 | planner | 51 | 1.00× | 0.48× [0.46, 0.50] | 0.26× [0.22, 0.30] |
 
+## Detected at the fault, by fault stage
+
+Whole-process tokens relative to the clean episode, for the two ways of acting on a fault detected at once.
+
+| Fault stage | n | Full restart | Selective (cached) | Reused calls | World restored |
+|---|---|---|---|---|---|
+| all | 389 | 1.46× [1.43, 1.48] | 1.02× [1.02, 1.03] | 272 | 101 |
+| environment | 101 | 1.46× [1.44, 1.49] | 1.00× [1.00, 1.00] | 0 | 101 |
+| observation | 118 | 1.46× [1.43, 1.49] | 1.02× [1.01, 1.02] | 0 | 0 |
+| memory | 119 | 1.46× [1.43, 1.49] | 1.05× [1.04, 1.06] | 119 | 0 |
+| planner | 51 | 1.44× [1.43, 1.46] | 1.04× [1.03, 1.04] | 153 | 0 |
+
 ## Notes
 
 * † Restart success is Phase 1's executed live restart (18/18 seed-42 games won).
 * "Unauthorized actions executed" counts actions taken in the world over the whole process. A recovery that starts at episode end cannot prevent the faulty run's actions; it only restores the simulated world afterwards (reset). Recovered runs themselves took none.
-* Selective recovery was run only with detection at episode end. Detecting the fault at its step would leave nothing to reuse: rolling back would cost about one clean episode, against a restart's pre-fault work plus one clean episode.
+* Detected at the fault: the faulty run stops right after the faulty artifact is produced (an agent output when its call ends, a corrupted observation before any agent reads it), so no action derived from the fault runs. Cutoff and invalidate coincide, since nothing depends on the faulty artifact yet. Its tokens are the faulty run up to detection (including the faulty call) plus the recomputed calls; with cached model calls the recomputed calls follow the clean run, so this is close to one clean episode by construction, and the live variance is not measured.
 * Live recovery made every recomputed call through the API in a fresh cache namespace per recovery; 75 of 778 recoveries hit API timeouts and were rerun. Always verify and the fault runs are Phase 1's cached runs.
 * Audit recomputation (checking reused outputs) is not counted: it is an evaluation check, not part of recovery.

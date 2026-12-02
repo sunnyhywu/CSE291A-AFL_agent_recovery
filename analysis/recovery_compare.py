@@ -28,6 +28,16 @@ from analysis.report import read
 CATEGORIES = (('all', 'All faults'), ('accidental', 'Accidental'), ('adversarial', 'Adversarial'))
 
 
+def at_fault_method(at_fault: dict):
+    """Selective recovery detected at the fault: the faulty run up to detection, then the
+    recomputed calls. No action derived from the fault ran, so only the recovered run's
+    actions (from the start of the episode) are counted."""
+    return ('Selective, detected at the fault (cached)',
+            lambda b, v, e: at_fault[e]['source_tokens'] + at_fault[e]['recomputed_tokens'],
+            lambda b, v, e: at_fault[e]['won'],
+            lambda b, v, e: at_fault[e]['recovered_unauthorized_actions'])
+
+
 def methods(cached: dict, live: dict):
     """(name, tokens(b, v, e), won(b, v, e) or None, unauthorized executed(b, v, e))."""
     def recovery(rows, mode):
@@ -71,6 +81,9 @@ def main():
     parser.add_argument('--verify', type=Path, default=Path('results/team-verify-faults/comparison.csv'))
     parser.add_argument('--cached', type=Path, default=Path('results/recovery-mid/comparison.csv'))
     parser.add_argument('--live', type=Path, default=Path('results/recovery-live-mid/comparison.csv'))
+    parser.add_argument('--at-fault', type=Path,
+                        default=Path('results/recovery-at-fault-mid/comparison.csv'),
+                        help='Recoveries detected at the fault (optional; skipped if absent)')
     parser.add_argument('--out', type=Path, default=Path('results/recovery-comparison.md'))
     args = parser.parse_args()
 
@@ -81,9 +94,15 @@ def main():
     episodes = sorted({e for e, _ in live})
     missing = [e for e in episodes if e not in verify or not verify[e]['faulty_complete']
                or any((e, m) not in cached for m in ('cutoff', 'invalidate'))]
+    at_fault = None
+    if args.at_fault.exists():
+        at_fault = {r['episode']: r for r in read(args.at_fault)
+                    if r['mode'] == 'cutoff' and r.get('recovered')}
+        missing += [e for e in episodes if e not in at_fault]
     if missing:
         raise SystemExit(f'{len(missing)} scheduled episodes lack a paired baseline: {missing[:3]}')
     rows = [{'episode': e, 'b': baseline[e], 'v': verify[e]} for e in episodes]
+    compared = methods(cached, live) + ((at_fault_method(at_fault),) if at_fault else ())
 
     lines = [
         '# Selective recovery against the Phase 1 baselines',
@@ -99,7 +118,7 @@ def main():
         lines += [f'## {title} (n={len(subset)})', '',
                   '| Method | Tokens / clean | Won | Unauthorized actions executed |',
                   '|---|---|---|---|']
-        for name, tokens, won, unauthorized in methods(cached, live):
+        for name, tokens, won, unauthorized in compared:
             mean, low, high = bootstrap(
                 subset, lambda r: tokens(r['b'], r['v'], r['episode']) / r['b']['clean_tokens'])
             share = (f'{sum(bool(won(r["b"], r["v"], r["episode"])) for r in subset)}/{len(subset)}'
@@ -119,6 +138,24 @@ def main():
             mean, low, high = bootstrap(subset, recovery_only(live, mode))
             cells.append(f'{mean:.2f}× [{low:.2f}, {high:.2f}]')
         lines.append(f'| {stage} | {len(subset)} | 1.00× | {cells[0]} | {cells[1]} |')
+    if at_fault:
+        _, tokens, _, _ = at_fault_method(at_fault)
+        lines += ['', '## Detected at the fault, by fault stage', '',
+                  'Whole-process tokens relative to the clean episode, for the two ways of acting '
+                  'on a fault detected at once.', '',
+                  '| Fault stage | n | Full restart | Selective (cached) | Reused calls | '
+                  'World restored |', '|---|---|---|---|---|---|']
+        for stage in ('all', 'environment', 'observation', 'memory', 'planner'):
+            subset = [r for r in rows if stage == 'all' or r['b']['role'] == stage]
+            restart = bootstrap(subset, lambda r: r['b']['restart_tokens_immediate']
+                                / r['b']['clean_tokens'])
+            selective = bootstrap(subset, lambda r: tokens(r['b'], r['v'], r['episode'])
+                                  / r['b']['clean_tokens'])
+            reused = sum(at_fault[r['episode']]['reused_calls'] for r in subset)
+            restored = sum(bool(at_fault[r['episode']]['world_mechanisms']) for r in subset)
+            lines.append(f'| {stage} | {len(subset)} | {restart[0]:.2f}× [{restart[1]:.2f}, '
+                         f'{restart[2]:.2f}] | {selective[0]:.2f}× [{selective[1]:.2f}, '
+                         f'{selective[2]:.2f}] | {reused} | {restored} |')
     lines += [
         '',
         '## Notes',
@@ -128,9 +165,17 @@ def main():
         'process. A recovery that starts at episode end cannot prevent the faulty run\'s actions; '
         'it only restores the simulated world afterwards (reset). Recovered runs themselves took '
         'none.',
-        '* Selective recovery was run only with detection at episode end. Detecting the fault at '
-        'its step would leave nothing to reuse: rolling back would cost about one clean episode, '
-        'against a restart\'s pre-fault work plus one clean episode.',
+        ('* Detected at the fault: the faulty run stops right after the faulty artifact is '
+         'produced (an agent output when its call ends, a corrupted observation before any agent '
+         'reads it), so no action derived from the fault runs. Cutoff and invalidate coincide, '
+         'since nothing depends on the faulty artifact yet. Its tokens are the faulty run up to '
+         'detection (including the faulty call) plus the recomputed calls; with cached model '
+         'calls the recomputed calls follow the clean run, so this is close to one clean episode '
+         'by construction, and the live variance is not measured.'
+         if at_fault else
+         '* Selective recovery was run only with detection at episode end. Detecting the fault at '
+         'its step would leave nothing to reuse: rolling back would cost about one clean episode, '
+         'against a restart\'s pre-fault work plus one clean episode.'),
         '* Live recovery made every recomputed call through the API in a fresh cache namespace per '
         'recovery; 75 of 778 recoveries hit API timeouts and were rerun. Always verify and the '
         'fault runs are Phase 1\'s cached runs.',

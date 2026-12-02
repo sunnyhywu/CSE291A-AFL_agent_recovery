@@ -24,6 +24,11 @@ with identical content and the recorded output is still valid:
 * `invalidate` (dependency-based): the faulty artifact and all of its recorded descendants
   are invalid and always recomputed.
 
+Both trust the given identity: a fault named one step early is reused by cutoff (its recorded
+inputs are unchanged), and one named a step late stays in the restored state. A `margin` m
+rolls back m steps further and also recomputes every agent output within m steps of the given
+artifact, so a fault misidentified by up to m steps is recomputed in either mode.
+
 Agents are stateless: an output depends only on the role, the call seed (derived from the
 workflow seed, role, step and attempt) and the input contents, never on artifact IDs. With
 `audit=True` every reused output is also recomputed and compared, at no counted cost.
@@ -208,15 +213,72 @@ def faulty_artifact(records: list[dict]) -> str | None:
     return None
 
 
+def shifted(records: list[dict], artifact_id: str, offset: int) -> str | None:
+    """The identity a detector `offset` steps off would give instead of `artifact_id`: the
+    first artifact of the same kind from the same producer at its step + `offset` (None if
+    that step has none).
+
+    Every step reads the previous step's results through its action, so one step early names
+    an ancestor of the faulty artifact, and one step late a result the fault already reached.
+    """
+    items = _artifacts(records)
+    target = next((a for a in items if a.id == artifact_id), None)
+    if target is None:
+        raise ValueError(f'Unknown faulty artifact: {artifact_id}')
+    return next((a.id for a in items if (a.producer, a.kind, a.step)
+                 == (target.producer, target.kind, target.step + offset)), None)
+
+
+def verifier_alarm(verified: list[dict]) -> int | None:
+    """The first step at which a verifier rejected a plan in a verified run, or None."""
+    return min((r['step'] for r in verified if r['record'] == 'artifact'
+                and r['kind'] == 'verification' and not r['content'].get('approved', True)),
+               default=None)
+
+
+def until_detection(records: list[dict], faulty_id: str) -> list[dict]:
+    """The faulty run as it stood when its faulty artifact was detected at once: right after
+    the artifact was produced, before anything consumed it.
+
+    An agent output is detected when its call ends. A corrupted observation is detected when it
+    arrives, before the step's first agent reads it; that call's start event is kept because
+    rolling back to the step begins there. Either way the world has executed only the actions
+    before the faulty artifact's step, so nothing derived from the fault reached it.
+    """
+    index = next((i for i, r in enumerate(records)
+                  if r['record'] == 'artifact' and r['id'] == faulty_id), None)
+    if index is None:
+        raise ValueError(f'Unknown faulty artifact: {faulty_id}')
+    artifact = records[index]
+    for end in range(index + 1, len(records)):
+        record = records[end]
+        if record['record'] != 'event':
+            continue
+        if artifact['producer'] in ROLES:
+            if record['kind'] == 'agent_call_end' and record['artifact_ids'][:1] == [faulty_id]:
+                return records[:end + 1]
+        elif record['kind'] == 'agent_call_start' and record['step'] == artifact['step']:
+            return records[:end + 1]
+    raise ValueError(f'The trace ends before the faulty artifact {faulty_id} could be detected')
+
+
 def recover(source: Path, faulty_id: str, workflow: Workflow, environment: Environment,
             mode='cutoff', world='reset', position: int | None = None, audit=False,
-            configuration=None) -> bool:
+            configuration=None, margin=0) -> bool:
     """Selectively recover `source` given its faulty artifact; returns the recovered success.
 
     `world` picks how the real world is restored at the first divergent action ('reset',
     'compensate' or 'auto', see `agent_recovery.world`). For compensation, `position` is how
     many recorded actions `environment` has executed (default: all, i.e. recovery starts after
     the faulty episode ended).
+
+    `margin` guards against a misidentified fault: recovery rolls back `margin` steps before the
+    given artifact's step, and every agent output from there to `margin` steps after it is
+    recomputed rather than reused, and every observation in that window, including the one the
+    restored state carries, is replaced by what the world showed (the recording stands in for
+    it, as for every recorded action, so a margin alone does not touch the world). A fault up to `margin` steps from the given artifact, earlier
+    or later, is then recomputed whatever its recorded inputs; outside that window the mode's
+    rule applies.
     """
     if mode not in MODES:
         raise ValueError(f'mode must be one of {", ".join(MODES)}')
@@ -237,20 +299,30 @@ def recover(source: Path, faulty_id: str, workflow: Workflow, environment: Envir
     if mismatched:
         # Reused outputs are only valid for the same agents, seeds and attempt structure.
         raise ValueError(f'Recovery workflow differs from the recorded run: {", ".join(mismatched)}')
+    if margin < 0:
+        raise ValueError('margin must be nonnegative')
+    start = max(0, faulty.step - margin)
     invalid = {faulty_id}
+    if margin:
+        invalid |= {a.id for a in artifacts.values()
+                    if (a.producer in ROLES or a.kind == 'observation')
+                    and start <= a.step <= faulty.step + margin}
     if mode == 'invalidate':
-        invalid |= descendants(records, faulty_id)
+        invalid |= {d for i in set(invalid) for d in descendants(records, i)}
     world_view = RecordedWorld(environment, recording(records), workflow.trace, world, position)
-    state = restore_agents(records, faulty.step, workflow)
-    world_view.start(faulty.step)
-    workflow.trace.event('recovery_started', faulty.step, mode=mode, world=world,
+    state = restore_agents(records, start, workflow)
+    world_view.start(start)
+    workflow.trace.event('recovery_started', start, mode=mode, world=world,
                          source=str(source), faulty_artifact=faulty_id, invalidated=len(invalid),
-                         audit=audit, prefix_agent_calls=state.agent_calls)
+                         audit=audit, prefix_agent_calls=state.agent_calls, margin=margin)
     if state.observation.id in invalid:
+        # The given observation is observed again; one that is only inside the margin's window
+        # is replaced by the recorded original, which the world showed before any corruption.
+        observe = world_view.observe if state.observation.id == faulty_id else world_view.recorded
         try:
-            state = refresh(workflow, state, world_view.observe(faulty.step))
+            state = refresh(workflow, state, observe(start))
         except Exception as exc:
-            workflow.trace.event('run_error', faulty.step, error_type=type(exc).__name__,
+            workflow.trace.event('run_error', start, error_type=type(exc).__name__,
                                  message=str(exc))
             raise
     workflow.reuse = SelectiveReuse(records, invalid, audit)
