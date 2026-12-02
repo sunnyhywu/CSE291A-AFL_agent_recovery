@@ -528,6 +528,11 @@ python -m experiments.run_recovery --faults results/team-faults --clean results/
     --namespace live-mid-r2 --workers 6
 python -m analysis.recovery_variability
 
+# Held-out games (final report §5.7): live clean and faulty runs of 18 unseen games (g003-g005 of
+# each task type, ~$3.6), then every replayed experiment and analysis/heldout.py. The report's
+# numbers ran the code from a worktree of the frozen commit e90119f:
+CODE=/path/to/e90119f-worktree experiments/heldout.sh   # resumable
+
 # Another actor changes the world (final report §5.8): 389 faults x 4 changes x 3 world modes,
 # ~2M live tokens (~$0.5); rerun the same command to resume
 python -m experiments.run_drift --faults results/team-faults --clean results/team-clean \
