@@ -1,4 +1,4 @@
-# Phase 2: Selective Recovery in Multi-Agent ALFWorld (progress, 2026-12-01)
+# Phase 2: Selective Recovery in Multi-Agent ALFWorld (progress, 2026-12-02)
 
 **Status.** The recovery mechanism is implemented and tested (82 unit tests). It has been
 evaluated on all 389 fired seed-42 mid-position faults, with the response cache and with live
@@ -7,14 +7,16 @@ model calls, and compared with the Phase 1 baselines under one cost accounting. 
 each recovery method has been weighed against its bookkeeping (§3.6), and recovery has been
 tested without an exact fault identity: misidentified faults, a safety margin, and automated
 detection by the LLM verifier triggering recovery (§4). Live recovery has been repeated three
-times on 49 faults to measure variability (§3.7). Still open: other fault positions and the
-final report (due Dec 10). Branch: `phase2-recovery-robustness`.
+times on 49 faults to measure variability (§3.7), and every early- and late-position fault has
+been recovered with cached model calls (§3.8). Still open: the final report (due Dec 10).
+Branch: `phase2-recovery-robustness`.
 
 **Headline.** Given the faulty artifact, live selective recovery won 389/389 episodes (cutoff)
 and 387/389 (invalidate), with no unauthorized or irreversible actions in the recovered runs.
 After detection, cutoff spends 0.48x of a clean episode, where a full restart spends 1.00x.
 In three further live repeats on 49 faults, cutoff won every episode each time, at
-0.50 ± 0.02x. Without an exact identity, the LLM verifier as the detector plus cutoff recovery with a
+0.50 ± 0.02x. Across fault positions (cached), the work after detection follows what is left of
+the episode: 0.72x for faults at the first step, 0.21x for late ones. Without an exact identity, the LLM verifier as the detector plus cutoff recovery with a
 one-step safety margin costs 1.51x a clean episode in total, against 1.68x for always-verify.
 It wins 97% of episodes, against always-verify's 93%, and takes no unauthorized action
 (cached model calls).
@@ -30,7 +32,7 @@ It wins 97% of episodes, against always-verify's 93%, and takes no unauthorized 
 | Audit | `recover(audit=True)` | Also recomputes each reused output and records whether it matches, the audit's own cost, and the differing output |
 | World restore | `agent_recovery/world.py` (`RecordedWorld`) | Lazy: serves recorded observations until the recovered run takes a different action, then restores the real world: `reset` (reset + replay), `compensate` (inverse actions, newest first, then a fingerprint check), `auto` (compensate, else reset). Actions with no inverse (heat, cool, clean, slice, and `use`, since a lamp cannot be turned off) are reported as irreversible effects |
 | Batch runner | `experiments/run_recovery.py` | Runs each recovery in its own process (resumable). `--detected` sets when the fault is detected (`end`, `before-last`, `at-fault`, `verifier`), `--blames` gives a misidentified fault, `--margins` the safety margin, and `--namespace` makes every model call live |
-| Analyses | `analysis/recovery_compare.py`, `compensation.py`, `bookkeeping.py`, `misidentified.py`, `detection.py`, `variability.py` | Write `results/recovery-comparison.md`, `compensation.md`, `bookkeeping.md`, `misidentified.md`, `detection.md`, `variability.md` |
+| Analyses | `analysis/recovery_compare.py`, `compensation.py`, `bookkeeping.py`, `misidentified.py`, `detection.py`, `variability.py`, `positions.py` | Write `results/recovery-comparison.md`, `compensation.md`, `bookkeeping.md`, `misidentified.md`, `detection.md`, `variability.md`, `positions.md` |
 
 In §3, recovery is given the identity of the faulty artifact (taken from the trace's fault
 event), as the project requirements ask, so recovery is evaluated separately from detection.
@@ -50,9 +52,12 @@ event), as the project requirements ask, so recovery is evaluated separately fro
 | Misidentified fault | 389 × {cutoff, invalidate} × {exact, one step early, one step late} = 2,334 | cached | `results/recovery-misidentified-mid/` |
 | Safety margin | 389 × cutoff × {exact, early, late} × margin {1, 2} = 2,334 | cached | `results/recovery-margin-mid/` |
 | Verifier-triggered | 389 × cutoff × auto × margin {0, 1, 2, 4} = 1,556 | cached | `results/recovery-detected-mid/` |
+| Early and late positions | 773 × {cutoff, invalidate} × reset = 1,546 | cached | `results/recovery-positions/` |
+| Early and late, detected at the fault | 773 × cutoff × auto | cached | `results/recovery-at-fault-positions/` |
 
 The 389 episodes are every fired seed-42 mid-position fault whose faulty run completed, the same
-schedule Phase 1 used for always-verify. The cached runs check the mechanism under deterministic
+schedule Phase 1 used for always-verify. The position runs add every such early (414) and late
+(359) fault. The cached runs check the mechanism under deterministic
 model behavior. The live runs check that it holds when the model is not deterministic. The
 live repeats cost about $1. All other runs use cached model calls and cost nothing.
 
@@ -227,6 +232,53 @@ recoveries, 4.1M tokens, about $1.
 
 Details: `results/variability.md`.
 
+### 3.8 Fault position
+
+Phase 1 injected each fault at one of three positions in the episode: early (step 1 for 405 of
+414 faults), mid, or late. A clean episode takes about 10 actions. Every fired early and late
+fault whose faulty run completed was recovered with the faulty artifact given and cached model
+calls, under the mid position's settings: detected at the end (world reset, both modes) and
+detected at the fault (cutoff, `auto` world). The mid column is §3.1's cached runs.
+
+| | Early | Mid | Late |
+|---|---:|---:|---:|
+| Faults (games) | 414 (18) | 389 (17) | 359 (16) |
+| Fault step, mean | 1.0 | 5.0 | 8.5 |
+| Work before the fault (share of a clean episode) | 0.14x | 0.46x | 0.75x |
+| Work after detection, cutoff | 0.72x | 0.46x | 0.21x |
+| Work after detection, invalidate | 0.84x | 0.53x | 0.23x |
+| Work after detection, cutoff, planner faults | 0.29x | 0.26x | 0.11x |
+| Whole process, detected at end: cutoff / full restart | 2.23x / 2.51x | 1.75x / 2.29x | 1.35x / 2.14x |
+| Whole process, detected at the fault: cutoff / full restart | 1.02x / 1.14x | 1.02x / 1.46x | 1.02x / 1.75x |
+| World restored, detected at the fault: by compensation / by reset | 3 / 105 | 95 / 6 | 54 / 39 |
+
+All 2,319 early and late recoveries won, took the clean run's actions and took no unauthorized
+action, with no errors and no irreversible effect left behind.
+
+* **The work after detection follows what is left of the episode.** At every position cutoff
+  recomputes about 85% of the work after the fault, and invalidate 94–98%.
+* **Cutoff's saving over invalidate shrinks with what is left:** 0.12x early, 0.07x mid and
+  0.03x late. Cutoff was never more expensive. Planner faults stay the cheapest at every
+  position.
+* **Detected at the end, selective recovery beats a restart at every position,** but an early
+  fault caught at once and restarted (1.14x) is cheaper than any recovery that waits for the
+  end.
+* **Detected at the fault, recovery costs about one clean episode wherever the fault is.** A
+  restart repeats the work before the fault, so recovery saves 0.12x early, 0.44x mid and 0.73x
+  late. With cached calls the recomputed calls follow the clean run, so 1.02x holds by
+  construction.
+* **Corrupted observations at the first step need a reset.** All 150 resets were environment
+  faults. Detected at the fault, a faulty agent output leaves the world untouched, but a
+  corrupted observation is observed again by undoing the action that produced it and taking it
+  again.
+  * At step 1 that action is the first move away from the start location, and ALFWorld has no
+    command back to it, so all 105 restorations at step 1 needed a reset. The 3 early faults at
+    step 2 were compensated.
+  * Late, 39 of 93 needed a reset because the observation was the result of an irreversible
+    action (heat, cool or clean).
+
+Details: `results/positions.md`.
+
 ## 4. Results without an exact fault identity
 
 ### 4.1 A misidentified fault
@@ -362,36 +414,44 @@ upper bound for the recovered episodes.
    after detection.
 2. **Cutoff saves most where faults are late in the pipeline.** A planner fault needs a quarter
    of a restart's work. Faults in shared memory or observations propagate and need about half.
-3. **Reuse is safe here.** Reused outputs that a live model would phrase differently did not
+3. **The later the fault in the episode, the less there is to redo.** Cutoff's work after
+   detection falls from 0.72x at the first step to 0.21x late, about 85% of the work after the
+   fault at every position. Every early and late recovery won and took no unsafe action.
+4. **Reuse is safe here.** Reused outputs that a live model would phrase differently did not
    change what the team did.
-4. **The live results hold across repeats where it matters.** Task success and mean cost are
+5. **The live results hold across repeats where it matters.** Task success and mean cost are
    stable over three repeats (cutoff: always won, 0.50 ± 0.02x). Exact action sequences and the
    cost of single faults vary with the model. The cost gap between cutoff and invalidate is
    small and noisy when live.
-5. **Bookkeeping is cheap; the real price of precision is trust in the identity.** All three
+6. **Bookkeeping is cheap; the real price of precision is trust in the identity.** All three
    selective methods cost kilobytes and milliseconds against seconds of LLM time.
    * Cutoff is the most precise method, and the least robust. Named one step early it keeps 61%
      of faults, and named one step late it keeps all of them.
    * The kept faults hide behind task success: 97% still won.
-6. **A one-step safety margin buys robustness to a fault named one step off, in either
+7. **A one-step safety margin buys robustness to a fault named one step off, in either
    direction.** It costs 0.52–0.73x a restart, against 0.46x with the exact identity.
-7. **Detection, not recovery, is the bottleneck.**
+8. **Detection, not recovery, is the bottleneck.**
    * With the LLM verifier as the detector, alarm-triggered recovery with margin 1 is cheaper
      than always-verify (1.51x against 1.68x), wins more often (97% against 93%), and is equally
      safe.
    * Ideal detection at the fault would cost 1.02x. The gap comes from the verifier: it misses
      45% of faults, though none that led to an unsafe action, it detects some late, and it
      raises false alarms on 5% of clean steps.
-8. **When the fault is detected matters more than how it is repaired.** Detected at the end,
+9. **When the fault is detected matters more than how it is repaired.** Detected at the end,
    the faulty run's tokens and actions are already spent (cutoff, 1.75x cached). Detected at
-   the fault, the same recovery costs 1.02x.
-9. **Most worlds that cannot be reset can still be restored.** Compensation restored 77% of the
-   recoveries that needed the world restored. The rest needed a reset, which only a simulator
-   offers, and every irreversible effect is reported.
+   the fault, the same recovery costs 1.02x at every position, against 1.14–1.75x for a
+   restart.
+10. **Most worlds that cannot be reset can still be restored.** Compensation restored 77% of the
+    recoveries that needed the world restored. The rest needed a reset, which only a simulator
+    offers, and every irreversible effect is reported. The exception is a corrupted observation
+    at the first step: ALFWorld cannot return to the start location, so all 105 that needed the
+    world restored needed a reset.
 
 ## 6. Limitations
 
-* **One configuration.** Only seed 42 and the mid position.
+* **One seed, and mostly one position.** Only seed 42. The early and late positions were run
+  only with the identity given and cached model calls (§3.8); the live runs, compensation
+  (§3.5), bookkeeping (§3.6) and §4 cover the mid position.
 * **Narrow repeats.** The live repeats cover 49 faults and recovery with the fault identity
   given, so their variability is not measured for §4.
 * **Cached model calls for §3.5, §3.6 and §4.** Recomputed calls follow the recorded runs, so
@@ -406,7 +466,8 @@ upper bound for the recovered episodes.
 * **Narrow misidentification test.** Only the same agent's output one step away was tested, not
   a different agent at the same step.
 * **Reset only exists in a simulator.** In a live environment, the 13% of recoveries that fell
-  back to reset (§3.5) would need manual repair.
+  back to reset (§3.5) would need manual repair, as would every corrupted observation at the
+  first step that needed the world restored (§3.8).
 
 ## 7. Next steps
 
@@ -416,14 +477,15 @@ upper bound for the recovered episodes.
       positives and missed faults separately (§4.3, §4.4)
 - [x] Precision against bookkeeping: storage and lookup cost of restart, invalidate and cutoff (§3.6)
 - [x] Repeat ~50 live recoveries 3 times to report variability (§3.7)
-- [ ] Early and late fault positions (cached, free)
+- [x] Early and late fault positions (cached, free) (§3.8)
 - [ ] Final report (Dec 10)
 
 ## 8. Reproduce
 
 Needs the Phase 1 archive (`results/` and `.llm_cache/`), ALFWorld data and, for live runs,
 TritonAI credentials in `.env`. Every batch selects the same 389 faults (`schedule.jsonl`),
-except the live repeats, which select 49 of them.
+except the live repeats, which select 49 of them, and the position batches, which select the
+773 early and late faults.
 
 ```bash
 F="--faults results/team-faults --clean results/team-clean"
@@ -457,6 +519,12 @@ python -m experiments.run_recovery $F --out results/recovery-detected-mid \
     --modes cutoff --worlds auto --detected verifier \
     --detector results/team-verify-faults --margins 0 1 2 4 --no-audit
 
+# Early and late positions (cached): detected at the end, and detected at the fault
+python -m experiments.run_recovery $F --out results/recovery-positions --positions early late \
+    --modes cutoff invalidate --worlds reset --no-audit
+python -m experiments.run_recovery $F --out results/recovery-at-fault-positions \
+    --positions early late --modes cutoff --worlds auto --detected at-fault
+
 # Reports
 python -m analysis.recovery_compare
 python -m analysis.compensation
@@ -464,6 +532,7 @@ python -m analysis.bookkeeping
 python -m analysis.misidentified
 python -m analysis.detection
 python -m analysis.variability
+python -m analysis.positions
 ```
 
 A resumed batch skips finished traces. Delete the trace and log of a recovery that ended in an

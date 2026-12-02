@@ -12,9 +12,13 @@ Baselines (no recovery, full restart) are Phase 1's fault runs (`--faults`); the
 runs cover the mid position only, so they are not compared here.
 """
 import argparse
+from collections import Counter
+import json
 from pathlib import Path
+import re
 import statistics
 
+from analysis.compensation import fallback_reasons, outcome as world
 from analysis.figures import bootstrap
 from analysis.report import read
 
@@ -48,6 +52,20 @@ def work(row: dict) -> float:
     return row['recomputed_tokens'] / row['clean_tokens']
 
 
+def fallback_reason(trace: Path) -> list[str]:
+    """`compensation.fallback_reasons`, naming the inverse missing at the first step."""
+    if not trace.exists():
+        return ['trace not available']
+    reasons = []
+    for line in trace.read_text().splitlines():
+        record = json.loads(line)
+        if record['record'] == 'event' and record['kind'] == 'world_restore_fallback':
+            reason = record['details']['reason']
+            if re.match(r"No admissible inverse for 'go to .*' at step 0$", reason):
+                reasons.append('no way back to the start location (first move)')
+    return reasons or fallback_reasons(trace)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--faults', type=Path, default=Path('results/team-faults/comparison.csv'))
@@ -66,7 +84,8 @@ def main():
     for r in runs:
         rows[r['position'], r['mode']].append(r)
     finished = {k: [r for r in group if r['status'] in FINISHED] for k, group in rows.items()}
-    at_fault = {r['episode']: r for path in (args.at_fault / 'comparison.csv', args.at_fault_mid)
+    at_fault = {r['episode']: {**r, 'directory': path.parent}
+                for path in (args.at_fault / 'comparison.csv', args.at_fault_mid)
                 if path.exists() for r in read(path) if r['mode'] == 'cutoff'}
     episodes = {p: sorted({r['episode'] for m in MODES for r in rows.get((p, m), [])})
                 for p in POSITIONS}
@@ -220,11 +239,35 @@ def main():
                            / i['b']['clean_tokens']),
                      sum(i['at']['reused_calls'] for i in items),
                      share(sum(bool(i['at']['world_mechanisms']) for i in items), len(items)),
+                     sum(world(i['at']) == 'compensated' for i in items),
+                     sum(world(i['at']) == 'reset' for i in items),
                      sum(len([x for x in (i['at']['irreversible_effects'] or '').split('|') if x])
                          for i in items)])
     lines += ['Detected at the fault, by position:', '']
     lines += table(['Position', 'Faults', 'Full restart', 'Selective cutoff', 'Reused calls',
-                    'World restored', 'Irreversible effects'], body) + ['']
+                    'World restored', 'by compensation', 'by reset', 'Irreversible effects'],
+                   body) + ['']
+
+    # Why compensation gave way to reset.
+    reasons = {p: Counter() for p in POSITIONS}
+    roles = Counter()
+    for p in POSITIONS:
+        for i in method_rows(p):
+            if i['at'] and world(i['at']) == 'reset':
+                roles[i['at']['role']] += 1
+                reasons[p].update(set(fallback_reason(i['at']['directory'] / i['episode']
+                                                      / 'cutoff-auto.jsonl')))
+    if any(reasons.values()):
+        names = sorted(set().union(*reasons.values()))
+        lines += ['Why compensation gave way to reset (recoveries detected at the fault):', '']
+        lines += table(['Reason'] + list(POSITIONS),
+                       [[name] + [reasons[p][name] for p in POSITIONS] for name in names]) + ['']
+        lines += [f'Faulty stage of these recoveries: '
+                  f'{", ".join(f"{role} {n}" for role, n in roles.most_common())}. Detected at the '
+                  'fault, a faulty agent output leaves the world untouched; a corrupted observation '
+                  'is observed again by undoing the action that produced it and taking it again. '
+                  'At step 1 that action is the first move away from the start location, which '
+                  'ALFWorld cannot return to.', '']
 
     args.out.write_text('\n'.join(lines) + '\n')
     print(f'Wrote {args.out}')

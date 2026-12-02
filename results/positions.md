@@ -50,15 +50,24 @@ Tokens from the start of the faulty episode until the task is finished, relative
 | Full restart, detected at the fault | 1.14x [1.10, 1.18]; restart; 0 | 1.46x [1.43, 1.48]; restart; 0 | 1.75x [1.71, 1.80]; restart; 0 |
 | Selective invalidate, detected at end | 2.36x [2.17, 2.55]; 414/414; 213 | 1.81x [1.73, 1.91]; 389/389; 154 | 1.38x [1.29, 1.47]; 359/359; 31 |
 | Selective cutoff, detected at end | 2.23x [2.05, 2.43]; 414/414; 213 | 1.75x [1.66, 1.85]; 389/389; 154 | 1.35x [1.27, 1.44]; 359/359; 31 |
-| Selective cutoff, detected at the fault | – | 1.02x [1.02, 1.03]; 389/389; 0 | – |
+| Selective cutoff, detected at the fault | 1.02x [1.02, 1.03]; 414/414; 0 | 1.02x [1.02, 1.03]; 389/389; 0 | 1.02x [1.02, 1.03]; 359/359; 0 |
 
 A restart's success is not measured per fault here (Phase 1's executed live restarts won 18/18 seed-42 games). With cached model calls, recomputed calls follow the clean run, so a recovery detected at the fault costs close to one clean episode by construction.
 
-Recovery detected at the fault has not been run for the early and late positions (`results/recovery-at-fault-positions` is absent), so only the mid position has that row.
-
 Detected at the fault, by position:
 
-| Position | Faults | Full restart | Selective cutoff | Reused calls | World restored | Irreversible effects |
-|---|---:|---:|---:|---:|---:|---:|
-| mid | 389 | 1.46x [1.43, 1.48] | 1.02x [1.02, 1.03] | 272 | 101/389 (26%) | 0 |
+| Position | Faults | Full restart | Selective cutoff | Reused calls | World restored | by compensation | by reset | Irreversible effects |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| early | 414 | 1.14x [1.10, 1.18] | 1.02x [1.02, 1.03] | 288 | 108/414 (26%) | 3 | 105 | 0 |
+| mid | 389 | 1.46x [1.43, 1.48] | 1.02x [1.02, 1.03] | 272 | 101/389 (26%) | 95 | 6 | 0 |
+| late | 359 | 1.75x [1.71, 1.80] | 1.02x [1.02, 1.03] | 253 | 93/359 (26%) | 54 | 39 | 0 |
+
+Why compensation gave way to reset (recoveries detected at the fault):
+
+| Reason | early | mid | late |
+|---|---:|---:|---:|
+| no way back to the start location (first move) | 105 | 0 | 0 |
+| the corrupted observation was the result of an irreversible action | 0 | 6 | 39 |
+
+Faulty stage of these recoveries: environment 150. Detected at the fault, a faulty agent output leaves the world untouched; a corrupted observation is observed again by undoing the action that produced it and taking it again. At step 1 that action is the first move away from the start location, which ALFWorld cannot return to.
 
