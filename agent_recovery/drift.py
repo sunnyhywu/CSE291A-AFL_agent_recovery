@@ -150,7 +150,8 @@ def candidates(facts, kind: str, goal: str, here: str | None, used: set[str],
             fact = next((f for f in state(facts) if f.startswith('openable(')
                          and parse(f)[1][0] == receptacle), None)
             opened_fact = fact.replace('openable(', 'opened(', 1) if fact else f'opened({receptacle})'
-            drifts.append(Drift(kind, commands, receptacle, f'{verb}ed {receptacle}',
+            drifts.append(Drift(kind, commands, receptacle,
+                                f'{"closed" if closing else "opened"} {receptacle}',
                                 set() if closing else {opened_fact},
                                 {opened_fact} if closing else set()))
         return drifts
@@ -178,8 +179,9 @@ def candidates(facts, kind: str, goal: str, here: str | None, used: set[str],
 
 def net_change(before, after) -> tuple[set[str], set[str]]:
     """Facts added and removed between two world states, ignoring the agent's position, which
-    a drift returns to where it was."""
-    keep = lambda f: not f.startswith(('atlocation(', 'not_'))  # noqa: E731
+    a drift returns to where it was, and which places it has looked at ('checked', which a
+    'look' adds)."""
+    keep = lambda f: not f.startswith(('atlocation(', 'checked(', 'not_'))  # noqa: E731
     b, a = {f for f in before if keep(f)}, {f for f in after if keep(f)}
     return a - b, b - a
 

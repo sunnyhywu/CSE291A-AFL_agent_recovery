@@ -128,11 +128,22 @@ def recover_one(args) -> int:
     drift = None
     try:
         if args.drift != 'none':
-            scratch = environment_for(start)
-            try:
-                drift = choose(records, executed, args.drift, args.source.parent.name, scratch)
-            finally:
-                scratch.close()
+            # One plan per episode and drift, shared by every world mode (planning replays the
+            # world for each candidate, which costs more than most recoveries).
+            if args.plan and args.plan.exists():
+                plan = json.loads(args.plan.read_text())
+                drift = plan and Drift(**{**plan, 'added': set(plan['added']),
+                                          'removed': set(plan['removed'])})
+            else:
+                scratch = environment_for(start)
+                try:
+                    drift = choose(records, executed, args.drift, args.source.parent.name, scratch)
+                finally:
+                    scratch.close()
+                if args.plan:
+                    args.plan.write_text(json.dumps(drift and {
+                        **vars(drift), 'added': sorted(drift.added),
+                        'removed': sorted(drift.removed)}, indent=1))
             if drift is None:
                 print(f'NO_DRIFT: no {args.drift} drift can be made in this world')
                 return 2
@@ -210,7 +221,7 @@ def run(out: Path, faults: Path, clean: Path, agents: Path, item: dict, drift: s
     else:
         command = [sys.executable, '-m', 'experiments.run_drift', 'one', '--source', str(source),
                    '--trace', str(trace), '--agents', str(agents), '--drift', drift,
-                   '--mode', mode, '--world', world]
+                   '--mode', mode, '--world', world, '--plan', str(directory / f'{drift}.plan.json')]
         env = {**os.environ, 'PYTHONHASHSEED': '0',
                'ALFWORLD_DATA': os.environ.get('ALFWORLD_DATA', str(Path.home() / '.cache/alfworld'))}
         started = time.monotonic()
@@ -237,6 +248,8 @@ def main():
         parser.add_argument('--drift', choices=DRIFTS, required=True)
         parser.add_argument('--mode', default='cutoff')
         parser.add_argument('--world', choices=WORLDS, required=True)
+        parser.add_argument('--plan', type=Path, help='Where the drift plan is kept (shared by '
+                            'the world modes of one episode)')
         raise SystemExit(recover_one(parser.parse_args(sys.argv[2:])))
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--faults', type=Path, required=True)
@@ -258,21 +271,25 @@ def main():
     else:
         schedule = select(args.faults, ['mid'], args.per_stratum or 10 ** 9, args.selection_seed)
         schedule_path.write_text(''.join(json.dumps(item) + '\n' for item in schedule))
-    jobs = [(item, drift, mode, world) for item in schedule for drift in args.drifts
-            for mode in args.modes for world in args.worlds]
-    print(f'{len(schedule)} faults, {len(jobs)} recoveries -> {args.out}', flush=True)
+    # The world modes of one episode and drift run one after another: the first plans the
+    # drift, the others reuse the plan.
+    jobs = [(item, drift, mode) for item in schedule for drift in args.drifts
+            for mode in args.modes]
+    print(f'{len(schedule)} faults, {len(jobs) * len(args.worlds)} recoveries -> {args.out}',
+          flush=True)
 
     def job(spec):
-        item, drift, mode, world = spec
-        return run(args.out, args.faults, args.clean, args.agents, item, drift, mode, world,
-                   args.timeout)
+        item, drift, mode = spec
+        return [run(args.out, args.faults, args.clean, args.agents, item, drift, mode, world,
+                    args.timeout) for world in args.worlds]
     rows = []
     with ThreadPoolExecutor(args.workers) as pool:
-        for row in pool.map(job, jobs):
-            rows.append(row)
-            print(f"{row['status']:10s} {row['drift']:10s} {row['world']:9s} won={row.get('won')} "
-                  f"live={row.get('live_calls')} lost={row.get('lost_update')} {row['episode']}",
-                  flush=True)
+        for group in pool.map(job, jobs):
+            for row in group:
+                rows.append(row)
+                print(f"{row['status']:10s} {row['drift']:10s} {row['world']:9s} "
+                      f"won={row.get('won')} live={row.get('live_calls')} "
+                      f"lost={row.get('lost_update')} {row['episode']}", flush=True)
     write_rows(args.out / 'comparison.csv', rows)
 
 

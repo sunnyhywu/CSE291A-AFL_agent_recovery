@@ -11,7 +11,7 @@ from agent_recovery.injection import FaultSpec, Injector
 from agent_recovery.recovery import faulty_artifact, read_records, recover, summarize
 from agent_recovery.trace import Trace
 from agent_recovery.world import RecordedWorld, recording
-from test_world import CLEAN, House, actions, team
+from test_world import CLEAN, HotGoalHouse, House, actions, recorded, team
 
 FACTS = [
     'inreceptacle(apple 1: object, countertop 1: receptacle)',
@@ -83,7 +83,8 @@ class DriftPlanningTests(unittest.TestCase):
                                  set(), random.Random(0))
         moved = [f for f in FACTS if 'apple 1: object, countertop 1' not in f]
         moved += ['inreceptacle(apple 1: object, countertop 2: receptacle)',
-                  'atlocation(agent1 : agent, loc 3: location)']
+                  'atlocation(agent1 : agent, loc 3: location)',
+                  'checked(loc 3: location)']  # a 'look' marks the place as checked
         added, removed = net_change(FACTS, moved)
         self.assertTrue(acceptable(drift, added, removed))
         drift.added, drift.removed = added, removed
@@ -112,32 +113,40 @@ class ValidatedRecoveryTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         # Step 1: a wrong 'go to microwave 1' instead of taking the apple; the run still ends.
-        self.source = self.root / 'detour.jsonl'
-        trace = Trace(self.source)
-        injector = Injector(FaultSpec(step=1, role='planner', operator='incorrect', seed=0))
+        self.source = self.faulty('detour.jsonl', FaultSpec(step=1, role='planner',
+                                                            operator='incorrect', seed=0))
+        # Step 2: a fault that never changes an action: the run follows the clean one.
+        self.reasoning = self.faulty('reasoning.jsonl', FaultSpec(step=2, role='observation',
+                                                                  operator='contradictory'))
+
+    def faulty(self, name, spec):
+        source = self.root / name
+        trace = Trace(source)
         try:
-            Workflow(team(), trace, oracle_hints=False, injector=injector).run(House())
+            Workflow(team(), trace, oracle_hints=False, injector=Injector(spec)).run(House())
         finally:
             trace.close()
+        return source
 
-    def drifted_house(self):
+    def drifted_house(self, source):
         """The real world just before the faulty run's last action, after another actor
         closed the fridge the agent had opened."""
         house = Forgiving()
         house.reset()
-        for command in actions(self.source)[:-1]:
+        for command in actions(source)[:-1]:
             house.step(command)
         self.assertTrue(house.fridge_open)
         house.fridge_open = False
         house.executed, house.attempted = [], []
-        return house, len(actions(self.source)) - 1
+        return house, len(actions(source)) - 1
 
-    def recover(self, world):
-        house, position = self.drifted_house()
+    def recover(self, world, source=None):
+        source = source or self.source
+        house, position = self.drifted_house(source)
         path = self.root / f'{world}.jsonl'
         trace = Trace(path)
         try:
-            won = recover(self.source, faulty_artifact(read_records(self.source)),
+            won = recover(source, faulty_artifact(read_records(source)),
                           Workflow(team(), trace, oracle_hints=False), house, world=world,
                           position=position)
         finally:
@@ -153,9 +162,13 @@ class ValidatedRecoveryTests(unittest.TestCase):
         self.assertNotIn('close fridge 1', house.executed)
 
     def test_validate_skips_the_conflict_and_never_resets(self):
-        path, house, won = self.recover('validate')
+        path, house, won = self.recover('validate', self.reasoning)
         self.assertTrue(won)
         self.assertEqual(actions(path), CLEAN)
+        # The observation the recovery starts from (step 2) is observed again in the real
+        # world: look (the world's own commands), undo to step 1 and take the apple again.
+        self.assertEqual(house.executed, ['look', 'go to countertop 1',
+                                          'move apple 1 to countertop 1'] + CLEAN[1:])
         (restore,) = summarize(path)['world_restores']
         self.assertEqual(restore['mechanism'], 'compensate')
         self.assertTrue(restore['validated'])
@@ -168,13 +181,7 @@ class ValidatedRecoveryTests(unittest.TestCase):
 
     def test_lazy_replay_logs_every_frame_it_serves_from_the_recording(self):
         # A fault that never changes an action: the recovered run follows the recording.
-        source = self.root / 'reasoning.jsonl'
-        trace = Trace(source)
-        injector = Injector(FaultSpec(step=2, role='observation', operator='contradictory'))
-        try:
-            Workflow(team(), trace, oracle_hints=False, injector=injector).run(House())
-        finally:
-            trace.close()
+        source = self.reasoning
         self.assertEqual(actions(source), CLEAN)
         house = Forgiving()
         house.reset()
@@ -190,8 +197,30 @@ class ValidatedRecoveryTests(unittest.TestCase):
         finally:
             trace.close()
         served = [r['step'] for r in read_records(path) if r.get('kind') == 'recorded_frame_served']
-        self.assertEqual(served, [3, 4])  # steps 2 and 3 replayed from the recording
+        # The observation it starts from (step 2), then steps 2 and 3 replayed from the recording.
+        self.assertEqual(served, [2, 3, 4])
         self.assertEqual(house.attempted, CLEAN[-1:])  # only the last action reached the world
+
+    def test_validate_resets_only_when_compensation_cannot_continue(self):
+        # Undoing past a heat leaves the apple hot, and putting it back in the fridge ends the
+        # episode: like auto, validate then falls back to a reset (a lost update under drift).
+        commands = ['go to countertop 1', 'take apple 1 from countertop 1', 'go to fridge 1',
+                    'open fridge 1', 'move apple 1 to fridge 1', 'take apple 1 from fridge 1',
+                    'heat apple 1 with microwave 1', 'go to countertop 1']
+        house = HotGoalHouse()
+        record = recorded(house, commands)
+        trace = Trace(self.root / 'ended.jsonl')
+        self.addCleanup(trace.close)
+        world = RecordedWorld(house, record, trace, 'validate')
+        world.materialize(5)
+        self.assertEqual(world.restores[-1]['mechanism'], 'reset')
+        self.assertFalse(house.hot)
+        # Re-observing an irreversible action's result needs a reset too.
+        house = House()
+        record = recorded(house, commands[:2] + ['heat apple 1 with microwave 1'])
+        world = RecordedWorld(house, record, trace, 'validate')
+        self.assertEqual(world.observe(3).text, 'You heat the apple 1 using the microwave 1.')
+        self.assertEqual(world.restores[-1]['mechanism'], 'reset')
 
     def test_validate_acts_only_in_the_real_world(self):
         class Fake:

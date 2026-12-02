@@ -19,12 +19,14 @@ Mechanisms for bringing the world to the state after j recorded actions:
   recorded actions.
 * `auto`: compensate, and fall back to reset if compensation is impossible or its fingerprint
   does not match.
-* `validate` (a world others also change): never serve the recording and never reset, since a
-  reset or snapshot would also undo what other actors did. At the first step, undo the agent's
-  own recorded actions as far as they can still be undone (an inverse that is no longer
-  admissible, because someone else changed that part of the world, is skipped and reported as a
-  conflict), then execute every action in the real world. Reuse is keyed by input contents, so
-  an observation that differs from the recorded one is recomputed with everything it reaches.
+* `validate` (a world others also change): never serve the recording, and reset only as a last
+  resort, since a reset or snapshot would also undo what other actors did. At the first step,
+  undo the agent's own recorded actions as far as they can still be undone (an inverse that is
+  no longer admissible, because someone else changed that part of the world, is skipped and
+  reported as a conflict), then execute every action in the real world. Reuse is keyed by input
+  contents, so an observation that differs from the recorded one is recomputed with everything
+  it reaches. When the world cannot be brought back without a reset (an irreversible action, or
+  an inverse that ended the episode), it falls back to one, as `auto` does.
 
 Layer 5: an action with no inverse (heat, cool, clean, slice, and use, since a lamp cannot be
 turned off) cannot be compensated. It is skipped and reported as an irreversible effect, never
@@ -152,16 +154,17 @@ class RecordedWorld:
         j = self.step_index
         if not self.live:
             # A recorded outcome stands in for the real world only for an action the real world
-            # has executed. A world restored by compensation can stop short of the recording
-            # (the fault was detected before the episode ended): once the recovered run reaches
-            # that point on the recorded path, the real world is already in the state it needs.
-            executed = len(self.record.actions) if self.mechanism == 'reset' else self.position
-            if self.mechanism != 'validate' and j < executed and command == self.record.actions[j]:
+            # has executed. The real world can stop short of the recording (the fault was
+            # detected before the episode ended): once the recovered run reaches that point on
+            # the recorded path, the real world is already in the state it needs. (A world that
+            # executed the whole recording has ended its episode, so a reset needs to restart.)
+            if self.mechanism != 'validate' and j < self.position and command == self.record.actions[j]:
                 self.step_index += 1
                 # Logged so that observations served from the recording can be audited later.
                 self.trace.event('recorded_frame_served', j + 1)
                 return self.record.frames[j + 1]
-            if self.mechanism != 'reset' and j == self.position:
+            if j == self.position and (self.mechanism != 'reset'
+                                       or self.position < len(self.record.actions)):
                 self.live = True
             else:
                 self.materialize(j)
@@ -172,8 +175,7 @@ class RecordedWorld:
         """What the world showed after `step` recorded actions. Like `step`, the recording stands
         in for the world only for actions the real world has executed; otherwise the world is
         observed again."""
-        executed = len(self.record.actions) if self.mechanism == 'reset' else self.position
-        if self.live or step > executed or self.mechanism == 'validate':
+        if self.live or step > self.position or self.mechanism == 'validate':
             return self.observe(step)
         return self.record.frames[step]
 
@@ -181,7 +183,7 @@ class RecordedWorld:
         """A fresh observation of the real world after `step` recorded actions, used to replace
         a corrupted tool result: restore the state before the last action and execute it again."""
         if step == 0:
-            if self.mechanism in ('compensate', 'validate'):
+            if self.mechanism == 'compensate':
                 self.trace.event('world_restore_failed', 0, mechanism='compensate',
                                  reason='the initial observation can only be re-observed by a reset',
                                  environment_actions=0)
@@ -195,11 +197,11 @@ class RecordedWorld:
                 # does not reproduce (it heats twice, or a lamp already on answers "Nothing
                 # happens."): only a reset brings the world back to before it.
                 reason = f'The result of the irreversible {last!r} can only be re-observed by a reset'
-                kind = ('world_restore_fallback' if self.mechanism == 'auto'
-                        else 'world_restore_failed')
+                kind = ('world_restore_failed' if self.mechanism == 'compensate'
+                        else 'world_restore_fallback')
                 self.trace.event(kind, step - 1, mechanism='compensate', reason=reason,
                                  environment_actions=0)
-                if self.mechanism != 'auto':
+                if self.mechanism == 'compensate':
                     raise RestoreFailed(reason)
                 self._reset_replay(step - 1)
             else:
@@ -210,13 +212,9 @@ class RecordedWorld:
 
     def materialize(self, j: int):
         """Bring the real world to its recorded state after j actions."""
-        if self.mechanism == 'validate':
-            self._compensate(j, strict=False)
-            self.live = True
-            return
-        if self.mechanism in ('compensate', 'auto'):
+        if self.mechanism in ('compensate', 'auto', 'validate'):
             try:
-                self._compensate(j)
+                self._compensate(j, strict=self.mechanism != 'validate')
                 self.live = True
                 return
             except RestoreFailed as failure:
@@ -275,9 +273,11 @@ class RecordedWorld:
                 # command to go where the agent already is.
                 continue
             undo = inverse(actions[i], location)
-            if undo is None or undo not in commands:
-                if strict:
-                    raise RestoreFailed(f'No admissible inverse for {actions[i]!r} at step {i}', spent)
+            if undo is None or (strict and undo not in commands):
+                # Without any inverse (the first 'go to': nothing returns the agent to the
+                # middle of the room) the world cannot be brought back, whoever else acted.
+                raise RestoreFailed(f'No admissible inverse for {actions[i]!r} at step {i}', spent)
+            if undo not in commands:
                 conflicts.append(actions[i])
                 continue
             frame = self.environment.step(undo)

@@ -333,16 +333,21 @@ def recover(source: Path, faulty_id: str | Iterable[str] | None = None,
                          source=str(source), faulty_artifact=earliest, suspects=sorted(suspects),
                          invalidated=len(invalid), audit=audit, margin=margin,
                          prefix_agent_calls=state.agent_calls)
-    if state.observation.id in invalid:
+    # `validate` trusts no recorded view of the world, so the observation the recovered run
+    # starts from is observed again too; otherwise it is the recording's, logged as served.
+    if state.observation.id in invalid or world == 'validate':
         # The given observation is observed again; one that is only inside the margin's window
         # is replaced by the recorded original, which the world showed before any corruption.
-        observe = world_view.observe if state.observation.id in suspects else world_view.recorded
+        observe = (world_view.observe if state.observation.id in suspects or world == 'validate'
+                   else world_view.recorded)
         try:
             state = refresh(workflow, state, observe(start))
         except Exception as exc:
             workflow.trace.event('run_error', start, error_type=type(exc).__name__,
                                  message=str(exc))
             raise
+    else:
+        workflow.trace.event('recorded_frame_served', start, initial=True)
     workflow.reuse = SelectiveReuse(records, invalid, audit)
     return workflow.resume(world_view, state, configuration)
 

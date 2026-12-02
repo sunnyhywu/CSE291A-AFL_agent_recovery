@@ -527,6 +527,13 @@ python -m experiments.run_recovery --faults results/team-faults --clean results/
     --out results/recovery-live-mid-r2 --modes cutoff invalidate --worlds reset --no-audit \
     --namespace live-mid-r2 --workers 6
 python -m analysis.recovery_variability
+
+# Another actor changes the world (final report §5.8): 389 faults x 4 changes x 3 world modes,
+# ~2M live tokens (~$0.5); rerun the same command to resume
+python -m experiments.run_drift --faults results/team-faults --clean results/team-clean \
+    --out results/drift-mid --drifts none relevant container irrelevant \
+    --worlds reset auto validate --workers 4
+python -m analysis.drift --runs results/drift-mid --out results/drift.md
 ```
 
 A resumed batch skips finished traces. Delete the trace and log of a recovery that ended in an
