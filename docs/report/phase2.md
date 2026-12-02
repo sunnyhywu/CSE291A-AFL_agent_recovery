@@ -94,7 +94,7 @@ Work after detection only (live, relative to a restart's 1.00x):
 | memory | 119 | 0.55x | 0.49x |
 | planner | 51 | 0.48x | 0.26x |
 
-The cached runs gave the same costs (cutoff 47%, invalidate 54% of a clean episode), so the
+The cached runs gave the same costs (cutoff 46%, invalidate 53% of a clean episode), so the
 savings are not an artifact of the cache.
 
 ### 3.2 Live recovery details
