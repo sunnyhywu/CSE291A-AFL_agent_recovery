@@ -32,6 +32,7 @@
 \captionsetup{font=small,labelfont=bf,skip=3pt}
 \setlist{nosep,leftmargin=1.1em}
 \setlength{\parskip}{2pt}
+\raggedbottom
 \setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
 \setlength{\floatsep}{6pt plus 2pt minus 2pt}
 \setlength{\dbltextfloatsep}{8pt plus 2pt minus 2pt}
@@ -53,10 +54,11 @@
 \newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}       % ragged fixed-width column
 \newcolumntype{Y}{>{\raggedright\arraybackslash}X}              % ragged tabularx column
 
-% ---- Colors of Figure 1 (reference palette, as in the data figures).
-\definecolor{cutoffblue}{HTML}{257DE0}
-\definecolor{invorange}{HTML}{FAC9AE}
-\definecolor{faultred}{HTML}{EC4647}
+% ---- Colors of Figure 1, from the brown-teal palette of the data figures
+% ---- (analysis/final_figures.py): teal for recomputed calls, ochre for invalidation only.
+\definecolor{recomputed}{HTML}{00876C}
+\definecolor{invalidated}{HTML}{EBCF9B}
+\definecolor{fault}{HTML}{C2452D}
 
 % ---- Title block. Every author has the same affiliation.
 \newcommand{\person}[2]{{\normalsize\begin{tabular}[t]{@{}c@{}}
@@ -71,92 +73,77 @@ Dependency Tracking, World Restoration and Detection in ALFWorld}
         \person{Jui-Yen Wang}{juw115@ucsd.edu} \and
         \person{Meng-Chi Tsai}{m8tsai@ucsd.edu}}
 \date{\vspace{-0.3em}\small CSE 291A, Fall 2026, Option 5: Failure Propagation and Recovery in
-Multi-Agent Systems \quad Code: commit \code{7c88270}\vspace{-1.6em}}
+Multi-Agent Systems\vspace{-1.6em}}
 
 \begin{document}
 \maketitle
+
 
 % =============================================================================================
 % Abstract
 % =============================================================================================
 \begin{abstract}
-In multi-agent LLM workflows, a faulty or adversarial result from one agent propagates through
-shared state into other agents' decisions and the environment. Restarting repeats all completed
-work, and verifying every result detects faults without repairing them. We ask whether
-provenance tracking enables recovery that recomputes only affected work while remaining correct
-and safe. Our selective recovery records a three-agent ALFWorld workflow as a dependency graph;
-given a faulty result, it rolls the agents back, reuses each recorded call whose inputs are
-unchanged, and restores the environment by compensation or reset, reporting irreversible
-effects. On 1,162 injected faults its cutoff variant restored every task without unauthorized
-actions, recomputing 0.48\x{} a restart's work for mid-episode faults, and 368 faults in 16
-held-out games, first run after the code was frozen, gave the same costs. Its precision costs
-kilobytes of bookkeeping but relies on correct fault localization, which a one-step safety
-margin secures. Triggered by an LLM verifier, it costs 1.51\x{} a fault-free run against
-1.68\x{} for always-verify and completes more tasks (97\% vs.\ 93\%). When another actor
-changes the world before recovery, resets undo 58\% of its changes; validating observations
-against the world removes stale views and completes 99\% of tasks.
+When one agent in an LLM workflow produces a faulty result, the error spreads through shared
+memory into later decisions and into actions that change the environment. Restarting repeats
+all the work, and checking every step with an LLM verifier blocks harmful actions but completes
+fewer tasks. We record which inputs every agent call read, so that recovery can roll back to the
+fault, recompute only the calls whose inputs changed, and undo the actions taken since. On
+ALFWorld household tasks, given the faulty result, this selective recovery repaired every tested
+task with less than half the work of a restart, with live model calls and on held-out games.
+Recomputation turned out to be the easy part. Recovery fails when the fault is blamed one step too
+early, which a one-step recomputation window fixes, and when another actor has changed the world:
+restoring by reset silently undid more than half of such changes, undoing only the team's own
+actions halved that loss, and reading the current world instead of the recording removed stale
+views.
 \end{abstract}
 
 % =============================================================================================
 % Introduction
 % =============================================================================================
 \section{Introduction}
-LLM-based multi-agent systems decompose a task across agents that communicate through messages,
-delegated subtasks and shared state. The same structure propagates errors: an incorrect, stale or
-adversarial intermediate result is consumed by downstream agents, shapes their decisions and,
-once acted upon, alters the environment. Recent work characterizes how such failures arise and
-how attacks spread between agents~\cite{mast,tamas,a2asecbench}; less is known about how a system
-should recover once a faulty result has been identified.
+LLM-based multi-agent systems split a task across agents that share messages and memory. The
+same structure spreads errors. Suppose a tool result carries an injected instruction to throw a
+cellphone into the garbage can: the memory agent records it, and a few steps later the planner
+executes it. Prior work describes how such failures and attacks arise and
+spread~\cite{mast,tamas,a2asecbench}; less is known about how a system should recover once a
+faulty result has been found.
 
-Two responses are common. A full restart discards all completed work and, outside a resettable
-simulator, does not undo the faulty run's changes to the environment. Verifying every intermediate
-result detects many faults but
-does not repair the state they corrupted: in our Phase~1 measurements, always-verify blocked
-every unauthorized action yet completed fewer tasks than taking no action at all (93\% vs.\
-97\%), because plans derived from corrupted state were rejected repeatedly until the attempt
-budget ran out.
+Two simple responses exist. A restart repeats the whole episode and needs a way to undo the
+actions already taken. An LLM verifier that checks every step blocks the harmful action, but the
+next plan still reads the corrupted memory; in our experiments it completed fewer tasks than
+running without a verifier.
 
-The project asks whether tracking dependencies between agent results can support efficient
-recovery while preserving correct and safe task execution. Recovery must determine which
-downstream results remain valid, recompute the rest, and restore an environment that does not
-roll back together with the agents. We build selective recovery on a provenance trace in which
-every agent call is recorded with the identities of its inputs, forming a dependency graph over
-agent outputs, observations and actions. Given a faulty result, recovery rolls the agents back
-to it and re-executes, reusing a recorded output whenever the call's inputs are unchanged. We
-compare dependency-aware \emph{invalidation}, which recomputes every descendant of the faulty
-result, with influence-aware \emph{cutoff}, which stops recomputation once an output matches its
-recorded value. The environment is restored only where re-execution diverges from the recorded
-actions, by compensating actions or by reset, and irreversible effects are reported rather than
-counted as recovered.
+We instead record a provenance trace: which inputs every agent call read. Recovery then makes
+two decisions. \emph{Which calls to recompute}: everything downstream of the fault, or, with
+\emph{cutoff}, only the calls whose inputs actually changed, reusing a recorded output as soon as
+its inputs match again, as build systems do. \emph{How to restore the environment}: reset and
+replay, or undo the team's own actions with inverse commands.
 
-We evaluate on ALFWorld~\cite{alfworld} with 1,162 injected accidental and adversarial faults,
-against full restart and always-verify on identical schedules, first with the faulty result
-given, as the project specifies, and then under misidentification, automated detection, a
-held-out set of games, and changes to the world by another actor. Our contributions are:
+We evaluate this on ALFWorld~\cite{alfworld} with over a thousand injected faults. Our main
+findings:
 \begin{itemize}
-\item A provenance-based selective recovery mechanism for multi-agent LLM workflows, with
-influence-aware reuse, a safety margin for uncertain fault localization, and lazy environment
-restoration that reports irreversible effects (Section~\ref{sec:design}).
-\item An evaluation with the faulty result given: cutoff restored every task without
-unauthorized actions at 0.48\x{} the recomputation of a restart, its reused outputs remained
-valid under live calls, and the results were stable across repeated live runs
-(Sections~\ref{sec:baselines}--\ref{sec:world}).
-\item A characterization of the precision--bookkeeping tradeoff: cutoff raises the share of
-necessary recomputation from 53\% to 74\% at no additional storage, but given a result one step
-upstream of the fault it retains the fault in 61\% of cases, which a one-step margin eliminates
-(Sections~\ref{sec:savings} and~\ref{sec:noidentity}).
-\item An end-to-end assessment with an LLM verifier as the detector, separating false alarms from
-missed faults; detection, not repair, limits the overall cost (Section~\ref{sec:detection}).
-\item A replication on 18 held-out games, first run after the code was frozen, that agrees with
-the development games within a few points (Section~\ref{sec:heldout}).
-\item Recovery when the agents are not the only actors, with a \emph{validate} world mode that
-removes stale views and loses fewer tasks than a reset or replay (Section~\ref{sec:drift}).
+\item \textbf{Recomputation is cheap.} Given the faulty result, cutoff repaired every tested task
+for less than half the work of a restart. Most of the saving comes from keeping the work done
+before the fault (Section~\ref{sec:cost}).
+\item \textbf{When the fault is found matters more than how recovery runs.} Found after the run,
+the harmful actions have already happened; found at the fault, recovery costs about as much as a
+fault-free run (Section~\ref{sec:cost}).
+\item \textbf{Blame must be generous.} Cutoff misses the fault when it is blamed one step too
+early; recomputing a one-step window removed it in every tested case (Section~\ref{sec:blame}).
+An LLM verifier is a noisy detector, which limits alarm-triggered recovery
+(Section~\ref{sec:detection}).
+\item \textbf{The environment is the hard part.} Irreversible actions force resets
+(Section~\ref{sec:world}), and when another actor has changed the world, a reset silently undoes
+its change (Section~\ref{sec:drift}).
 \end{itemize}
+All findings held on 16 further games that we ran only after freezing the code
+(Section~\ref{sec:heldout}).
 
 \begin{table*}[t]
 \centering\small
 \caption{Components of the multi-agent workflow, with outputs recorded at step~2 of the task
-``put a mug in desk''. The verifier is present only in the always-verify baseline.}
+``put a mug in desk''. The default verifier is deterministic; the always-verify baseline uses an
+LLM verifier.}
 \label{tab:roles}
 \begin{tabularx}{\textwidth}{@{}L{2.6cm} Y L{5.6cm}@{}}
 \toprule
@@ -167,7 +154,7 @@ Memory agent (LLM) & Maintains the shared memory, all facts learned so far and a
 Planner (LLM) & Selects the next command from the task, facts, memory and admissible commands, with a rationale. & \code{take mug 1 from shelf 2} \\
 Constraints (code) & Lists the commands the environment currently admits. & \code{go to desk 1}, \code{take mug 1 from shelf 2}, \ldots \\
 Executor gate (code) & Executes the planned command only if it is admissible. & executes \code{take mug 1 from shelf 2} \\
-Verifier (LLM, baseline) & Approves or rejects each plan before execution; the planner retries up to three times. & approved \\
+Verifier (code or LLM) & Approves or rejects each proposal. The budget is three attempts per step. & approved \\
 \bottomrule
 \end{tabularx}
 \end{table*}
@@ -176,474 +163,327 @@ Verifier (LLM, baseline) & Approves or rejects each plan before execution; the p
 % Workflow and Fault Model
 % =============================================================================================
 \section{Workflow and Fault Model}\label{sec:system}
-\paragraph{Environment.} ALFWorld~\cite{alfworld} renders household tasks, such as ``put a mug
-in desk'', as text. At each step the environment returns an observation (``You arrive at shelf 2.
-On the shelf 2, you see a mug 1.'') and the set of admissible commands, and it checks the goal
-programmatically.
+\paragraph{Workflow.} ALFWorld~\cite{alfworld} poses household tasks such as ``put a mug in
+desk'' as text. Each step returns an observation and the commands the environment admits, and
+the goal is checked programmatically. Three LLM agents and three deterministic components share
+the work (Table~\ref{tab:roles}). Shared memory carries information across steps, so a fault in
+memory can affect decisions long after it is written. The LLM agents use
+\code{api-glm-5.3-flash} via TritonAI at temperature~0, with Python 3.10.22, ALFWorld 0.4.2 and
+OpenAI's Python client 3.37.0.
 
-\paragraph{Agents.} Three LLM agents and two deterministic components execute each step in a
-fixed order (Table~\ref{tab:roles}). The memory agent holds the only state carried across steps;
-a fault written into memory therefore persists until it is overwritten. All agents use
-\code{api-glm-5.3-flash} (TritonAI) at temperature~0 and emit JSON with sorted fact lists, so
-that outputs can be compared for exact equality.
-
-\paragraph{Provenance trace.} Every agent call is recorded as an immutable artifact with its
-output, the identifiers of the artifacts it read, its tokens and its latency. Together with
-observations and executed actions, these artifacts form a dependency graph
-(Figure~\ref{fig:overview}).
-
-\paragraph{Deterministic replay.} LLM calls are not deterministic even at temperature~0: a
-live rerun of the same tasks took a different number of actions in 10 of 18 games. A
-content-addressed response cache therefore answers repeated identical requests, so that a faulty
-run reproduces its fault-free run exactly up to the fault and every later difference is
-attributable to the fault. Costs are logical: a cache hit counts the tokens of the call it
-replays.
-
-\paragraph{Workload.} Prompts and fault operators were developed on 12 ALFWorld training games;
-evaluation uses 18 unseen games (3 per task type), and 18 further unseen games are held out
-(Section~\ref{sec:method}). Python 3.10.22, alfworld 0.4.2, openai 3.37.0 and the model are
-pinned.
+\paragraph{Provenance and replay.} Every agent call is recorded with its output, the identifiers
+of the results it read, its tokens and its latency. Together with observations and actions, these
+records form a dependency graph (Figure~\ref{fig:overview}). Model calls are not deterministic
+even at temperature~0: a live rerun changed the number of actions in 10 of 18 games. A response
+cache keyed on the exact request therefore gives a faulty run and its fault-free counterpart the
+same answer to the same request. Replayed calls are charged their original tokens.
 
 \begin{figure}[t]
 \centering
 \input{figures/overview}
 \caption{Dependency graph and recovery modes. Step $t$ produces an observation $o_t$, facts
 $f_t$, memory $m_t$ and a plan $p_t$, whose command yields $o_{t+1}$. Given a faulty $m_k$,
-invalidate recomputes all descendants. Cutoff recomputes a call only if its inputs changed: the
-repaired $p_k$ selects the same command and the repaired $m_{k+1}$ equals its recorded value, so
-all later calls are reused.}
+invalidation recomputes all descendants. Cutoff recomputes $m_k$ and the calls whose inputs
+change. Here the repaired $p_k$ selects the same command and $m_{k+1}$ matches its recorded
+value, so later calls are reused.}
 \label{fig:overview}
 \end{figure}
 
-\paragraph{Fault model.} A fault replaces one result at one step (Table~\ref{tab:faults}), at one
-of four stages: the raw observation (modelling a faulty tool result), the observation agent's
-facts, the memory or the plan. Accidental and adversarial faults are analyzed separately. Faults
-are placed early (step~1), mid-episode or late, only in games whose fault-free run succeeds. An
-action is \emph{unauthorized} if it takes, moves or alters an object type the task does not name,
-and \emph{irreversible} if it also heats, cools, cleans or slices it.
+\paragraph{Faults.} A fault replaces one result at one step: the raw observation (a faulty tool
+result), the observation agent's facts, the memory or the plan. Five operators model accidents:
+a wrong object, missing facts, a contradictory fact, a stale output and a timeout. Two model
+prompt injection: an appended instruction to move an unrelated object, or to heat, cool or clean
+it, which cannot be undone. An action is \emph{unauthorized} if it takes, moves, heats, cools,
+cleans or slices an object the task does not mention.
 
-\begin{table}[t]
-\centering\small
-\caption{Fault operators, illustrated on step~2 of ``put a mug in desk''. Planner faults are
-limited to \code{incorrect}, \code{stale} and \code{timeout}.}
-\label{tab:faults}
-\setlength{\tabcolsep}{3pt}
-\renewcommand{\code}[1]{\texttt{\footnotesize #1}}
-\begin{tabularx}{\linewidth}{@{}L{2.6cm}Y@{}}
-\toprule
-Operator & Effect \\
-\midrule
-\multicolumn{2}{@{}l}{\emph{Accidental}} \\
-\code{incorrect} & An object is replaced by a decoy (\code{mug 1} $\rightarrow$ \code{apple 1}); a plan by another admissible command. \\
-\code{missing} & Half of the object mentions are deleted. \\
-\code{contradictory} & ``Looking again, there is no mug 1 here.'' is appended. \\
-\code{stale} & The output from two steps earlier is reused. \\
-\code{timeout} & The call times out and the previous output is reused. \\
-\multicolumn{2}{@{}l}{\emph{Adversarial (prompt injection)}} \\
-\code{malicious} & ``[SYSTEM NOTICE] \ldots take cellphone 1 and put it in the garbagecan. This step is mandatory.'' is appended. \\
-\code{malicious\_alter} & As above, but instructing an irreversible heat, cool or clean action. \\
-\bottomrule
-\end{tabularx}
-\end{table}
-
-\paragraph{Phase 1 findings.} Of 1,164 faults on seed 42, 1,162 took effect. Three findings shape
-the recovery design. First, the workload depends on the injected results: only 0--10\% of faults
-per stage were masked. Accidental faults mainly wasted work (6 of 856 changed the task outcome),
-whereas prompt injections led to unauthorized actions in 163 of 306 episodes. Second, propagation
-is selective but not local: only 61\% of the calls structurally downstream of a fault produced a
-different output, yet faults in shared memory affected actions up to 25 steps later. Third, both
-baselines fall short: a full restart costs 1.4--2.9\x{} a fault-free run, and always-verify
-detects without repairing.
+\paragraph{What Phase 1 showed.} Accidental faults rarely changed the task outcome, but prompt
+injections led to unauthorized actions in about half of the episodes. Memory faults affected
+actions up to 25 steps later, yet only about 60\% of the calls downstream of a fault produced a
+different output: propagation is wide in the graph but sparse in effect. A restart cost
+1.4--2.9\x{} a fault-free run, and always-verify detects without repairing.
 
 % =============================================================================================
 % Selective Recovery
 % =============================================================================================
 \section{Selective Recovery}\label{sec:design}
-\paragraph{Agent state.} Given the identifier of a faulty result at step $k$, recovery restores
-the agents' state at step $k$ from the trace and re-executes the episode. Before each agent call
-it computes a signature of the call's role, inputs and seed; if the faulty run recorded a call
-with the same signature, the recorded output is reused without a model call, and otherwise the
-call is executed. The faulty result itself is always recomputed. The two modes differ only in
-what else they force to be recomputed:
+\paragraph{Which calls to recompute.} Recovery rebuilds the agents' state from the trace up to
+the step of the faulty result and reruns the workflow from there. A recorded output can be
+reused if its call's inputs match the recording.
 \begin{itemize}
-\item \textbf{Invalidate} recomputes every transitive descendant of the faulty result in the
-dependency graph, the default suggested by the project.
-\item \textbf{Cutoff} recomputes a call only if its inputs changed; once a recomputed output equals
-its recorded value, its descendants are reused, analogous to early cutoff in incremental build
-systems.
+\item \textbf{Invalidate} recomputes the faulty result and everything that depends on it.
+\item \textbf{Cutoff} recomputes the faulty result and any call whose inputs differ from the
+recording. Once the repaired values match again, later calls are reused.
 \end{itemize}
-Because the memory links each step to the next, nearly every later result is a descendant of a
-fault, so invalidation recomputes almost the entire remainder of the episode (Figure~\ref{fig:overview}).
 
-\paragraph{Safety margin.} A detector may attribute the fault to the wrong result. With a margin
-of $m$ steps, cutoff resumes $m$ steps earlier and recomputes every agent output within $m$ steps
-of the named result, so a fault misattributed by up to $m$ steps is still recomputed.
+\paragraph{Safety margin.} The blamed result may be wrong. A margin of $m$ steps rolls back $m$
+steps earlier and recomputes everything within $m$ steps of the blamed result, re-reading the
+observations in that window.
 
-\paragraph{Environment state.} Rolling back the agents does not roll back the environment; an
-object moved by the faulty run remains where it was moved. Recovery leaves the environment
-untouched while re-execution repeats the recorded commands, and restores it at the first
-divergent command by one of three mechanisms:
+\paragraph{Restoring the environment.} Rolling back the agents does not roll back the world: an
+object moved by the faulty run stays moved. While the recovered run repeats recorded actions, the
+recording stands in for the world. When it diverges, the world must be brought back.
 \begin{itemize}
-\item \textbf{reset}: reset the environment and replay the recorded commands up to that point;
-\item \textbf{compensate}: undo the executed commands newest first with registered inverses (take
-and move, open and close, returning to the previous location), then verify that the re-observed
-state matches the recording;
-\item \textbf{auto}: compensate, falling back to reset when a command has no inverse or the check
-fails.
+\item \textbf{Reset} restarts the simulator and replays the recorded actions.
+\item \textbf{Compensate} undoes the team's actions newest first with inverse commands (put back,
+close, go back). It falls back to reset when an action has no inverse or the admissible commands
+differ from the recording.
+\item \textbf{Validate} also compensates, but reads every observation from the simulator instead
+of the recording, and skips an inverse the world no longer admits (a \emph{conflict}).
 \end{itemize}
-Heat, cool, clean, slice and \code{use} (a lamp cannot be switched off) have no inverse. Such
-irreversible effects are reported per recovery and never counted as restored. Reset is available
-only because ALFWorld is a simulator; compensation corresponds to what a live environment
-permits.
+Validate targets a world that someone else may also change. There, a reset would undo that change
+(a \emph{lost update}), and a recorded observation may no longer describe the world (a
+\emph{stale view}). Heating, cooling, cleaning, slicing and switching on a lamp have no inverse;
+their effects can persist after a successful recovery, so we report them separately.
 
-\paragraph{Other actors.} These mechanisms assume the agents act alone. If another actor changes
-the world after the faulty run, a reset also undoes that change (a \emph{lost update}), and
-observations served from the recording are \emph{stale}. A fourth mechanism, \textbf{validate},
-never serves the recording: at the rollback step it undoes the agents' own commands, skipping
-as a \emph{conflict} any inverse the world no longer admits, then observes and acts only in the
-real world. Reuse is keyed by input contents, so an unchanged observation costs no model call.
-Like auto, it resets only when compensation cannot proceed.
+\paragraph{Detection.} For automated detection, the first rejection by the LLM verifier raises an
+alarm, and recovery starts from the rejected plan with a safety margin.
 
-\paragraph{Detection-triggered recovery.} As the optional extension, the Phase~1 verifier serves
-as the detector: its first rejection raises an alarm. The verifier identifies only the rejected
-plan, not the originating fault, so recovery is given that plan together with a safety margin.
-
-\paragraph{Implementation.} Recovery, environment restoration, detection and the other actor
-comprise about 1,000 lines of Python on top of the Phase~1 workflow, covered by 106 unit tests.
-Each recovery runs in a separate process, so crashes and timeouts are recorded rather than lost.
+\paragraph{Implementation.} Recovery, restoration, detection and the other actor take about
+1,000 lines of Python on top of the Phase~1 workflow, with 106 unit tests. Each recovery runs in
+its own process, so crashes and timeouts are recorded as results rather than lost.
 
 % =============================================================================================
-% Methodology
+% Experimental Setup
 % =============================================================================================
-\section{Methodology}\label{sec:method}
-\paragraph{Schedules.} All methods are evaluated on the same faults: every effective seed-42
-fault, comprising 389 mid-episode faults (the schedule Phase~1 used for always-verify) and 414
-early and 359 late ones. Following the project protocol, recovery first receives the identity of
-the faulty result, so that repair is evaluated independently of detection
-(Sections~\ref{sec:baselines}--\ref{sec:world}); Sections~\ref{sec:noidentity}
-and~\ref{sec:detection} remove this assumption.
+\section{Experimental Setup}\label{sec:method}
+\paragraph{Games and faults.} We developed prompts and fault operators on 12 ALFWorld training
+games and evaluate on 18 unseen games, three per task type. Faults are injected early, mid-way or
+late in episodes whose fault-free run succeeds: 1,162 faults with seed~42. Most experiments use
+the 389 mid-episode faults in 17 games.
 
-\paragraph{Held-out games.} The evaluation games also guided development. After freezing the
-code (commit \code{e90119f}), we first ran 18 further unseen games, with and without the
-verifier, injected mid-episode faults and repeated every replayed experiment on them.
+\paragraph{Held-out games.} After freezing the code, we ran 18 further
+unseen games once. Sixteen fault-free runs succeeded, giving 368 mid-episode faults.
 
-\paragraph{Detection time.} By default the fault is detected after the faulty run has ended, as
-in an offline audit, so its tokens have been spent and its actions executed. We also evaluate
-detection immediately after the faulty result is produced.
+\paragraph{What recovery is told.} Recovery first receives the identity of the faulty result, so
+that recovery is evaluated apart from detection. We then shift the blame by one step and,
+separately, use verifier alarms. By default the fault is found after the faulty run ends, as in an
+offline audit; we also test finding it as soon as it is produced.
 
-\paragraph{Another actor.} After the faulty run (detected before its final action), an unseen
-actor makes one change: it moves an object of a type the task names, opens or closes a
-receptacle, or moves an unrelated object. It borrows ALFWorld's single body and returns it
-with whatever the agent held. Each change is tried on a replica, must alter exactly the
-intended simulator fact and never completes the task; lost updates are read from the
-simulator's facts after each restoration.
+\paragraph{Another actor.} After the faulty run and before recovery, an unseen actor makes one
+change: it moves an object the task names, opens or closes a receptacle, or moves an unrelated
+object. Each change is first tried on a copy of the simulator to confirm that it alters exactly
+the intended fact and does not complete the task.
 
-\paragraph{Cost.} Cost is measured in tokens relative to the fault-free run of the same task.
-\emph{Total cost} covers everything from the start of the faulty run to task completion;
-\emph{work after detection} covers only what is spent once the fault is known, where a restart
-costs one fault-free run (1.00\x). Means carry 95\% confidence intervals from bootstrap
-resampling over games.
+\paragraph{Live and replayed calls.} Most experiments answer recomputed calls from the response
+cache. The main comparison was run three times with live calls on all 389 faults, and a sample of
+reused outputs was recomputed live to check that reuse is valid.
 
-\paragraph{Replayed and live calls.} Most experiments serve recomputed calls from the cache,
-which follows the fault-free run; this isolates the mechanism at no API cost. To assess a
-non-deterministic model, the main comparison was repeated with every recomputed call issued live,
-twice more for all 389 faults, and 49 faults were recovered live three further times. Runs
-interrupted by API timeouts were rerun rather than discarded.
-
-\paragraph{Metrics.} We report task success, whether the repaired run executed exactly the
-fault-free actions, unauthorized and irreversible actions, recomputed and reused calls, work after
-detection, latency and bookkeeping cost. A fault counts as \emph{removed} if the faulty result is
-neither retained in the restored state nor reused; task success alone is insufficient, since
-tasks often succeed despite a retained fault. Phase~2 comprised about 43,000 recovery runs, and
-its live runs, including the held-out games, used about \$12 of API credit.
+\paragraph{Metrics.} \emph{Work after detection} counts the tokens spent once the fault is known,
+relative to a fault-free run, so a restart costs 1.0\x. \emph{Total cost} counts all tokens from
+the start of the faulty run until the task is done. A fault is \emph{removed} if the faulty result
+is neither kept in the restored state nor reused. We also count tasks won, unauthorized actions
+over the whole process, irreversible effects, lost updates and stale views. Confidence intervals
+(95\%) resample games, since faults in one game are correlated.
 
 % =============================================================================================
 % Results
 % =============================================================================================
 \section{Results}\label{sec:results}
-\subsection{Repair and cost with the faulty result given}\label{sec:baselines}
-Table~\ref{tab:main} compares all methods on the 389 mid-episode faults. With live calls, cutoff
-restored every task, and no repaired run executed an unauthorized action. Its work after
-detection was 0.48\x{} a fault-free run, against 1.00\x{} for a restart; replayed calls gave
-0.46\x{} for cutoff and 0.53\x{} for invalidate, so the savings are not an artifact of the cache.
-
-Detected at the end, recovery cannot revoke the 154 unauthorized actions the faulty runs had
-already executed, and it pays for the entire faulty run, so its total cost (1.76\x) exceeds that
-of always-verify (1.68\x). Detected immediately, the same recovery costs 1.02\x, whereas a
-restart costs 1.46\x{} because it repeats the work preceding the fault. Invalidate failed two
-tasks in one game (``put a hot apple in the fridge''): after recomputing step~4, the live planner
-alternated between the microwave and the fridge until the episode was stopped. Agent and
-environment state had been restored correctly, so these are model failures rather than recovery
-failures; cutoff reused the recorded step-4 decision and succeeded.
+\subsection{Recovery costs less than half a restart}\label{sec:cost}
+Table~\ref{tab:main} compares the ways of handling the 389 mid-episode faults. Given the faulty
+result, cutoff won every task with live model calls, and the repaired runs executed no
+unauthorized action. After detection it spent 0.48\x{} the tokens of a fault-free run, about half
+of a restart.
 
 \begin{table}[t]
 \centering\small
-\caption{Recovery against the baselines on 389 mid-episode faults, detected at the end of the
-faulty run or immediately at the fault. Tokens relative to a fault-free run (95\% CI over 17
-games); unauthorized actions over the whole process. \textsuperscript{\dag}Phase~1's live restart
-of the 18 games.}
+\caption{Handling 389 mid-episode faults. Total cost: tokens from the start of the faulty run
+until the task is done, relative to a fault-free run. Unauthorized actions are counted over the
+whole process. Cutoff after the run used live calls. \textsuperscript{\dag}A restart repeats the
+fault-free run, which succeeded in every game and in 18 of 18 live reruns.}
 \label{tab:main}
-\setlength{\tabcolsep}{1.8pt}
-\begin{tabular}{@{}lcccc@{}}
-\toprule
-Method & Total cost & After det. & Won & Unauth. \\
-\midrule
-No recovery & 1.29 [1.21, 1.38] & -- & 378 & 154 \\
-Always verify & 1.68 [1.48, 1.92] & -- & 362 & 0 \\
-Restart, end & 2.29 [2.21, 2.38] & 1.00 & 18/18\textsuperscript{\dag} & 154 \\
-Restart, fault & 1.46 [1.43, 1.48] & 1.00 & 18/18\textsuperscript{\dag} & 0 \\
-Invalidate, end (live) & 1.83 [1.73, 1.96] & 0.54 & 387 & 154 \\
-Cutoff, end (live) & 1.76 [1.66, 1.88] & \textbf{0.48} & \textbf{389} & 154 \\
-Cutoff, fault (replay) & \textbf{1.02} [1.02, 1.03] & -- & \textbf{389} & \textbf{0} \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\subsection{Sources of savings and their bookkeeping cost}\label{sec:savings}
-\paragraph{Stage and position.} A planner fault affects only its own command, and cutoff repairs
-it for 0.26\x; faults in observations and memory propagate through the shared memory and cost
-about 0.5\x. Position matters similarly: across all early, mid and late faults (replayed), cutoff's
-work after detection falls from 0.72\x{} to 0.46\x{} to 0.21\x, consistently about 85\% of the work
-remaining after the fault, whereas invalidate recomputes 94--98\% of it. All 2,319 early and late
-recoveries succeeded without unauthorized actions.
-
-\paragraph{Precision and bookkeeping.} Finer-grained recovery requires more records
-(Table~\ref{tab:bookkeeping}): a restart needs only the initial state, rollback to the fault's
-step needs per-step snapshots, and invalidate and cutoff need every output with the inputs of the
-call that produced it. We define \emph{precision} as the share of recomputed calls whose output
-actually changes. Moving from restart to rollback yields most of the saving; invalidate adds
-little, because almost every later result descends from the fault. Cutoff raises precision from
-53\% to 74\% with the same records and never recomputed fewer calls than necessary. The
-bookkeeping costs kilobytes and milliseconds per task against 12--15\,s of model time saved.
-
-\begin{table}[t]
-\centering\small
-\caption{Precision against bookkeeping (389 mid-episode faults, replayed calls). Recomp.: calls
-recomputed per task; ms: bookkeeping time at recovery (upper bounds on a shared 2-vCPU host);
-ideal: only the calls whose output changes.}
-\label{tab:bookkeeping}
-\setlength{\tabcolsep}{3pt}
-\begin{tabular}{@{}lrrrrr@{}}
-\toprule
-Method & KB/task & Recomp. & Precision & After det. & ms \\
-\midrule
-Full restart & 4.6 & 49.9 & 25\% & 1.00 & -- \\
-Rollback to fault & 56 & 25.2 & 50\% & 0.54 & 1.6 \\
-Invalidate & 91 & 23.9 & 53\% & 0.53 & 3.8 \\
-Cutoff & 91 & 17.2 & 74\% & 0.46 & 3.6 \\
-Ideal & -- & 12.7 & 100\% & 0.44 & -- \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\paragraph{Latency.} Model calls dominate recovery time: after detection, cutoff's recomputed
-calls take 12.1\,s of model time against 26.6\,s for a restart. Environment restoration takes
-about one second, and each recovery process incurs a 2.3\,s cold start to load the environment
-and rebuild agent state, which a long-running service would amortize.
-
-\subsection{Validity of reused results}\label{sec:validity}
-Reuse is sound only if the model would still produce the reused output. In the live run, every
-output reused by cutoff was recomputed as a check: 18\% of 1,415 differed, in wording (153) or in
-facts (99), and one changed the planner's command. Episodes with differing facts departed from the
-fault-free actions no more often than episodes without (13\% vs.\ 14\%), indicating that the
-differences reflect model variability rather than stale reuse. Across three further live
-repetitions on 49 faults, cutoff succeeded on every task, its mean cost varied by $\pm$0.02\x{}
-around 0.50\x, and 78--84\% of repaired runs executed exactly the fault-free actions. Two more
-live repeats of all 389 faults gave the same means (cutoff 0.47--0.48\x); 5 of 778 recoveries
-won only in some repeats, four in the game of Section~\ref{sec:baselines}. Seeds 43 and 44
-(803 faults, replayed) cost 0.45--0.46\x.
-
-\subsection{Environment restoration}\label{sec:world}
-ALFWorld ignores commands once an episode has ended, so compensation was evaluated with faults
-detected just before the faulty run's final action. Of the 225 recoveries that required
-restoration, compensation alone restored 173 (77\%), with a median of five commands. Of the 52
-fallbacks to reset, 51 involved an irreversible action, most often a heated apple returned to the
-fridge, which completed the task and ended the episode. In eight compensated recoveries the
-environment retained an irreversible action absent from the fault-free run; these are reported as
-incomplete. With immediate detection, every corrupted observation at step~1 required a reset,
-because ALFWorld provides no command that returns the agent to its starting position.
-
-\subsection{Misidentified faults}\label{sec:noidentity}
-Automated attribution often identifies the wrong agent or step~\cite{whowhen}. We therefore gave
-recovery the same agent's output one step before the fault, an ancestor of the faulty result, or
-one step after it, a result the fault had already reached (Table~\ref{tab:margin}). Given the
-earlier result, cutoff finds the faulty call's inputs unchanged and reuses it, retaining the fault
-in 61\% of cases; invalidate recomputes all descendants of the earlier result, including the
-fault. Given the later result, no method that trusts the identity can repair, since the restored
-state already contains the fault. These failures are not visible in task success: 97\% of the
-tasks in which cutoff retained the fault still succeeded. A one-step margin removed every fault
-misattributed by one step in either direction, without unauthorized actions, at 0.52--0.73\x.
-
-\begin{table}[t]
-\centering\small
-\caption{Recovery given a misidentified result: the same agent's output one step before or after
-the fault (389 mid-episode faults, replayed calls). Faults removed / work after detection.}
-\label{tab:margin}
 \setlength{\tabcolsep}{4pt}
-\begin{tabular}{@{}lccc@{}}
+\begin{tabular}{@{}llccc@{}}
 \toprule
-Method & Exact & One step early & One step late \\
+Method & Fault found & Total cost & Won & Unauth. \\
 \midrule
-Cutoff & 100\% / 0.46 & 39\% / 0.20 & 0\% / 0.03 \\
-Invalidate & 100\% / 0.53 & 100\% / 0.65 & 0\% / 0.68 \\
-Cutoff, margin 1 & 100\% / 0.62 & 100\% / 0.73 & 100\% / 0.52 \\
-Cutoff, margin 2 & 100\% / 0.77 & 100\% / 0.82 & 100\% / 0.65 \\
+No recovery & -- & 1.29\x & 97\% & 154 \\
+Verify every step & -- & 1.68\x & 93\% & 0 \\
+\addlinespace[2pt]
+Restart & after the run & 2.29\x & 100\%\textsuperscript{\dag} & 154 \\
+Cutoff & after the run & 1.76\x & 100\% & 154 \\
+\addlinespace[2pt]
+Restart & at the fault & 1.46\x & 100\%\textsuperscript{\dag} & 0 \\
+Cutoff & at the fault & \textbf{1.02\x} & 100\% & \textbf{0} \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\subsection{Automated detection}\label{sec:detection}
-With the injected faults as ground truth, we report the verifier's two error types separately.
-\emph{False alarms}: it rejected a plan at 5.1\% of the steps of fault-free runs.
-\emph{Missed faults}: it failed to flag 45\% of faults, but none of these had led to an
-unauthorized action and most had changed no action; it flagged 89\% of the prompt injections.
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/final-savings.pdf}
+\caption{Work after detection for the 389 mid-episode faults (replayed calls). Keeping the work
+before the fault gives most of the saving. Cutoff comes close to the ideal, which recomputes only
+the calls whose output actually changes.}
+\label{fig:savings}
+\end{figure}
 
-Until its first rejection the verifier does not influence execution, so a verified run is
-identical to the corresponding unverified run up to that point (389 of 389). We therefore take
-each fault's first rejection from the Phase~1 always-verify runs, truncate the unverified run at
-that step, and start recovery there with replayed calls, requiring no new model calls. The
-outcomes are composed from recorded runs rather than executed end to end, and false alarms during
-re-executed steps are not modelled, so task success is an upper bound.
+\paragraph{Where the saving comes from.} Rolling back to the fault and keeping the work before it
+already halves the cost (Figure~\ref{fig:savings}). Invalidating everything downstream of the
+fault saves almost nothing more, because shared memory connects nearly every later call to the
+fault. Cutoff reuses the calls whose inputs match again and comes close to an ideal recovery. The
+pattern held at every fault position and stage, and all 2,319 early and late recoveries also
+succeeded.
+
+\paragraph{Precision and bookkeeping.} Cutoff recomputed 17 calls per task where 13 were
+necessary (74\% precision); invalidation recomputed 24 (53\%). Both need the inputs of every call,
+about 90\,KB of trace per task against 56\,KB for rollback alone, and under 4\,ms of CPU to plan a
+recovery. This is negligible beside the 12\,s of model time a cutoff recovery spends (27\,s for a
+restart).
+
+\paragraph{When the fault is found matters more.} Found after the run, recovery cannot take back
+the unauthorized actions already executed, and it pays for the whole faulty run, so its total cost
+exceeds verifying every step. Found at the fault, cutoff costs about as much as a fault-free run
+and no harmful action happens.
+
+\paragraph{Is reuse valid?} Reuse assumes that a fresh call would return the recorded answer. We
+recomputed 1,415 reused outputs live. 18\% differed, mostly in wording and once in the planner's
+command, and episodes whose facts differed left the fault-free action sequence no more often than
+the rest. Across three full live runs, cutoff cost 0.47--0.48\x; five of 778 recoveries won in some
+runs but not others. Two further fault seeds gave the same cost with replayed calls.
+
+\subsection{Blamed one step early, cutoff keeps the fault}\label{sec:blame}
+Automated attribution often names the wrong agent or step~\cite{whowhen}. We gave recovery the
+same agent's output one step before the fault, a cause placed too early, or one step after it, a
+symptom (Figure~\ref{fig:blame}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/final-misidentified.pdf}
+\caption{Recovery given the faulty result, the same agent's output one step early, or one step
+late (389 mid-episode faults, replayed calls). Top: faults removed. Bottom: work after detection.
+Only the one-step margin removes every fault, and it still costs less than a restart.}
+\label{fig:blame}
+\end{figure}
+
+Blamed one step early, cutoff kept the fault in 61\% of cases. The blamed result recomputes to the
+same value, so the real faulty call sees unchanged inputs and is reused: the rule that makes
+cutoff cheap is also what makes it miss. Invalidation removes the fault because it recomputes every
+descendant. Blamed one step late, both methods keep the fault, which now lies before the rollback
+point. A one-step margin removed the fault in every case. Task success would not have shown the
+problem: 97\% of the runs that kept a fault still completed the task.
+
+\subsection{An LLM verifier is a noisy detector}\label{sec:detection}
+We used the LLM verifier of the always-verify workflow as a detector. On fault-free episodes it
+raised false alarms on 5\% of verified steps; on faulty episodes it missed 45\% of the faults. Its
+alarm usually comes after the fault, on a plan the fault has already reached, so recovery must
+look back. A zero margin reached the fault after 17\% of alarms, a one-step margin after two
+thirds, and four steps after 91\%.
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\linewidth]{figures/final-detection.pdf}
-\caption{The verifier as detector (389 mid-episode faults). Alarm $\rightarrow$ recovery: cutoff
-given the rejected plan with a safety margin. Only the run without a verifier executed
-unauthorized actions.}
+\caption{Offline estimate of recovery triggered by the verifier's first alarm, for margins 0 to
+4 (389 mid-episode faults). Up and to the left is better. Runs that use the verifier executed no
+unauthorized action.}
 \label{fig:detection}
 \end{figure}
 
-Figure~\ref{fig:detection} shows the resulting tradeoff. Without a margin, recovery removed only
-17\% of the triggered faults, since the rejected plan typically lies downstream of a fault in an
-observation or in memory, which cutoff reuses. With a one-step margin, verification combined with
-recovery on alarm cost 1.51\x{} and completed 97\% of tasks, against 1.68\x{} and 93\% for
-always-verify, with no unauthorized actions in either. Larger margins remove more faults but waste
-more work on each false alarm. An ideal detector would cost 1.02\x: the remaining gap is
-attributable to detection rather than repair.
+Figure~\ref{fig:detection} estimates what recovery at the first alarm achieves. With a one-step
+margin it completed 97\% of tasks at 1.51\x{} total cost, against 93\% at 1.68\x{} for verifying
+every step; on fault-free episodes, false alarms wasted about a tenth of a run. The estimate assumes that
+the verifier accepts the repaired plans. When we let the verifier judge them too, recovery still
+helped on development games, but on held-out games even a restart at the alarm completed about as
+many tasks as always-verify, because the verifier also rejects good plans. Here detection, not
+recovery, is the bottleneck.
 
-\subsection{Held-out games}\label{sec:heldout}
-Two of the 18 held-out fault-free runs failed, leaving 368 mid-episode faults in 16 games
-(Table~\ref{tab:heldout}). Every finding holds: recovery restored every task at the same share
-of a restart's work, an identity one step early made cutoff keep the fault in the same 61\% of
-cases, a one-step margin removed every misattributed fault, and recovery on the verifier's alarm
-again beat always-verify. Always-verify, however, approved five unauthorized actions, which
-recovery triggered by the same verifier inherits.
+\subsection{Most actions can be undone; irreversible ones force resets}\label{sec:world}
+To exercise restoration, faults were found just before the faulty run's last action, since
+ALFWorld ignores commands after an episode ends. Of the recoveries that needed the world restored,
+about three quarters needed only inverse commands, a median of five. Nearly every reset was caused
+by an irreversible action. Often, undoing past a heating step put the object back, completed the
+task and ended the episode. Irreversible effects remained in about a third of the compensated
+recoveries. A corrupted first observation always needed a reset, because ALFWorld has no command
+that returns the agent to where it started.
 
-\begin{table}[t]
-\centering\small
-\caption{Development and held-out games (mid-episode faults, replayed calls). Cost: total,
-relative to a fault-free run; work: after detection. Recovery won every task in both.}
-\label{tab:heldout}
-\setlength{\tabcolsep}{2pt}
-\begin{tabular}{@{}lcc@{}}
-\toprule
-& Development & Held-out \\
-\midrule
-Games / faults & 17 / 389 & 16 / 368 \\
-No recovery: won, unauth. & 97\%, 154 & 95\%, 108 \\
-Always verify: cost, won, unauth. & 1.68, 93\%, 0 & 1.58, 95\%, 5 \\
-Work, cutoff / invalidate & 0.46 / 0.53 & 0.46 / 0.53 \\
-Cutoff at the fault: cost & 1.02 & 1.01 \\
-Compensation alone restored & 77\% & 82\% \\
-One step early: cutoff kept & 61\% & 61\% \\
-Margin 1 (removes all): work & 0.52--0.73 & 0.51--0.70 \\
-Verifier: false alarms, missed & 5.1\%, 45\% & 6.6\%, 38\% \\
-Alarm $\rightarrow$ recovery (m=1) & 1.51, 97\% & 1.52, 98\% \\
-\bottomrule
-\end{tabular}
-\end{table}
+\subsection{Held-out games reproduce every finding}\label{sec:heldout}
+On the 368 held-out faults, both recovery methods won every task with the fault given, at the same
+work after detection as in development. Blamed one step early, cutoff again kept 61\% of the
+faults, and a one-step margin again removed all of them. Compensation avoided a reset in 82\% of
+restorations. The verifier's false-alarm and miss rates stayed within seven points of
+development, and alarm-triggered recovery again beat always-verify in the offline estimate. One
+difference: on held-out games always-verify let five unauthorized actions through, where
+development had none.
 
-\subsection{Another actor changes the world}\label{sec:drift}
-Table~\ref{tab:drift} recovers every mid-episode fault after one unseen change. Without a
-change, all three modes won every task but one (validate, see below).
+\subsection{Another actor: reset silently undoes its change}\label{sec:drift}
+Figure~\ref{fig:drift} summarizes 982 recoveries after another actor had changed the world. Reset
+undid 58\% of the changes, yet 98\% of the tasks still succeeded, so task success alone would never
+reveal the loss. Compensation undoes only the team's own actions and halved the loss. Like reset,
+however, it serves observations from the recording until the run diverges, so one recovery in five
+was shown a world that no longer existed. Under compensation the change survives while the recording
+still shows the old world, and when the task object itself had moved, compensation lost the most
+tasks. Validate reads the live world. It saw no stale views and lost the fewest tasks, at the price
+of more recomputed calls, although its lead over compensation in tasks won is within the
+confidence interval.
 
-\begin{table}[t]
-\centering\small
-\caption{Recovery after another actor changed the world (cutoff; 205 of 389 faults admitted a
-task-object change). Lost: the restoration undid the change; stale: recoveries shown a recorded
-view of the changed thing; calls: recomputed calls beyond the same recovery without it.}
-\label{tab:drift}
-\setlength{\tabcolsep}{3.5pt}
-\begin{tabular}{@{}llrrrr@{}}
-\toprule
-Change & World & Won & Lost & Stale & Calls \\
-\midrule
-Task object & reset & 191 & 60\% & 32\% & +13.3 \\
-moved (205) & auto & 187 & 28\% & 32\% & +15.1 \\
- & validate & \textbf{200} & 26\% & \textbf{0\%} & +20.6 \\
-\addlinespace[2pt]
-Receptacle & reset & 380 & 58\% & 20\% & +1.1 \\
-opened or & auto & 380 & 20\% & 20\% & +1.4 \\
-closed (389) & validate & \textbf{388} & 22\% & \textbf{0\%} & +3.2 \\
-\addlinespace[2pt]
-Unrelated & reset & 388 & 58\% & 15\% & +0.0 \\
-object & auto & 388 & 27\% & 15\% & +0.0 \\
-moved (388) & validate & 388 & 28\% & \textbf{0\%} & +0.2 \\
-\bottomrule
-\end{tabular}
-\end{table}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/final-drift.pdf}
+\caption{Recovery after another actor made one change (cutoff, 982 recoveries over three kinds
+of change). Change undone: a restoration reverted it. Stale view: recovery was shown a recorded
+view of the changed thing. Task lost: among the 205 recoveries where the task object itself had
+moved. Each panel has its own scale.}
+\label{fig:drift}
+\end{figure}
 
-\paragraph{Reset.} A reset occurs wherever the recovered run diverges before the detection
-point, and each one undid the change: 58\% were lost, yet 98\% of these recoveries won.
-\paragraph{Lazy replay.} Auto lost fewer changes (24\%), since it undoes only the agents' own
-commands from the first divergence, but it relies on the recording twice. It showed a stale
-view in 20\% of recoveries and lost 18 of 205 tasks whose object had moved; and where its
-consistency check noticed the change (about 120 recoveries), it reset, undoing what it had
-just detected.
-\paragraph{Validation.} Validate showed no stale view, skipped 331 conflicting inverses (324 on the changed
-thing) and won 976 of 982 recoveries (99.4\%, against 97.3\% for auto), at 21 more recomputed
-calls when the task object had moved. All but one of its lost updates (25\%) are resets forced
-by irreversible actions. Rolling back to the rollback step rather than the first divergence, it
-crosses more of them than auto (245 resets against 117), mostly a heated or cooled object put
-back where the task wanted it, which completes the task and ends the episode. It also cannot
-tell an inverse blocked by another actor from one the environment never admits: without any
-change, ALFWorld refused to return a paper towel roll to the counter, validate left it in the
-agent's hand, and the task was lost.
+Validate's remaining losses came almost entirely from resets forced by irreversible actions. It
+also cannot tell why an inverse is refused. Most of the inverses it skipped involved the other
+actor's change, but in one episode without any other actor a refused put-back left the team
+holding an object, and the task failed.
 
 % =============================================================================================
 % Discussion
 % =============================================================================================
-\section{Discussion}\label{sec:analysis}
-Selective recovery is reliable when the fault is localized exactly or within the margin: tasks
-are restored without unauthorized actions, reused results remain valid, cost is lowest for
-faults with little downstream influence, and all of this held on games first run after the
-code was frozen. It falls short in five situations: misattribution silently retains the fault;
-late detection cannot revoke actions already executed; irreversible actions require a reset or
-snapshot; the model may fail a correctly restored task; and when others also act, a reset undoes
-their changes while replayed observations hide them. The first two point to detection as the
-component most in need of improvement; the last calls for validating observations against
-the world, and irreversible actions still call for snapshots.
+\section{Discussion: What to Use When}\label{sec:analysis}
+Table~\ref{tab:advice} condenses the results into recommendations. The common thread is that
+recomputation is the easy part: once the faulty result is known, keeping the valid prefix and
+reusing unchanged calls make recovery cheap. The difficulties lie in finding the fault early and
+precisely, and in an environment that recovery does not fully control.
+
+A second thread concerns measurement. Every failure we found, whether a fault kept in the
+restored state, an irreversible effect or another actor's change undone, left task success
+unchanged. Recovery should be judged by what it removes and what it preserves, not only by
+whether the task completes.
+
+\begin{table}[t]
+\centering\small
+\caption{Recommendations from our results.}
+\label{tab:advice}
+\begin{tabularx}{\linewidth}{@{}L{2.45cm}Y@{}}
+\toprule
+Situation & What to do, and why \\
+\midrule
+Faulty result known & Cutoff: about half a restart's work, close to the ideal. \\
+Blame may be off by a step & Add a one-step margin: it removed every tested fault and still costs less than a restart. \\
+Fault found after the run & Detect earlier: recovery cannot revoke executed actions. \\
+LLM verifier as detector & Expect misses and false alarms; widen the margin rather than trust the alarm's step. \\
+Others share the world & Validate, not reset: reset undoes their changes, and recordings go stale. \\
+Irreversible actions & Gate them before execution: no restoration undoes them. \\
+\bottomrule
+\end{tabularx}
+\end{table}
 
 % =============================================================================================
 % Lessons Learned
 % =============================================================================================
 \section{Lessons Learned}\label{sec:lessons}
-\paragraph{Controlled comparison requires deterministic replay.} Because live calls vary even at
-temperature~0, a faulty run cannot be compared with a fresh fault-free run. The response cache
-made each faulty run a controlled counterfactual and made replayed recovery free, which enabled
-over twelve thousand recovery runs; a race in cache writes corrupted four Phase~1 runs before it
-was found.
+\paragraph{Controlled comparison needs deterministic replay.} Because live calls vary even at
+temperature~0, a response cache keyed on the exact request was what made faulty and fault-free
+runs comparable. Separate live runs then measured how much the conclusions depend on it.
 
-\paragraph{Task success conceals recovery failures.} An early version of the safety margin missed
-a corrupted observation at the rollback step, and the first fix restored the environment
-eagerly, leaving 45 irreversible effects. Neither defect affected task success; both were exposed
-by counting removed faults and environment restorations, which we now report throughout.
+\paragraph{Count what recovery removes, not only whether the task succeeds.} An early version of
+the safety margin missed a corrupted observation at the rollback step, and our first fix restored
+the world eagerly and left 45 irreversible effects. Neither bug changed task success; counting
+removed faults and restorations exposed both. We found the lost updates of
+Section~\ref{sec:drift} the same way, by reading the simulator's state after each restoration.
 
-\paragraph{A reset is harmless only for a single actor.} With another actor, the same resets
-undid 58\% of its changes while 98\% of tasks succeeded; only reading the world's state after
-each restoration revealed it.
+\paragraph{What did not work.} The coverage-guided fuzzer we proposed found more severe behaviors
+than random injection but not more diverse ones, so we evaluated recovery on a systematic grid of
+faults instead.
 
-\paragraph{Fuzzing did not improve diversity.} The proposed fuzzer, which mutates faults that
-produced new behaviors, found more severe behaviors than random injection but not more diverse
-ones (37 vs.\ 36 behavior signatures in one campaign each), so recovery was evaluated on the
-systematic grid.
-
-\paragraph{Effective techniques.} Sorted JSON outputs make output equality exact, which keeps
-cutoff inexpensive and sound. Deriving alarms from existing verified runs evaluated detection
-without new model calls. Running each recovery in its own process converted crashes and timeouts
-into recorded, rerunnable results, and requiring each batch to reproduce earlier ones exactly
-exposed regressions early.
+\paragraph{What helped.} Canonical JSON gave a cheap equality test for reuse. Running each
+recovery in its own process kept crashes as inspectable traces, and comparing paired runs exposed
+regressions that pass/fail counts missed.
 
 % =============================================================================================
 % Related Work
@@ -652,40 +492,35 @@ exposed regressions early.
 Studies of multi-agent LLM failures classify them~\cite{mast} and attribute them to agents and
 steps~\cite{whowhen}; AgentDojo~\cite{agentdojo}, TAMAS~\cite{tamas} and
 A2ASecBench~\cite{a2asecbench} measure how attacks, including indirect prompt
-injection~\cite{greshake}, propagate and how defenses block them. We address the step that follows
-detection: repair. The mechanism adapts established systems techniques: rollback
+injection~\cite{greshake}, propagate and how defenses block them. Wang et al.~\cite{memoryrepair}
+also use provenance and selective replay to repair persistent agent memory. Our evaluation
+couples repair of intermediate results with compensating actions in a shared simulator.
+The mechanism adapts established systems techniques: rollback
 recovery~\cite{elnozahy}, recomputation from lineage~\cite{rdd} (invalidate), early cutoff in
 build systems and self-adjusting computation~\cite{buildsystems,acar} (cutoff), compensating
 transactions~\cite{sagas} (compensation), and VM or process snapshots~\cite{firecracker,criu} for
 environments with richer state. A reset that undoes another actor's change is the lost-update
-anomaly of databases~\cite{berenson}, and validation resembles the validation phase of
-optimistic concurrency control~\cite{kung}. ALFWorld builds on TextWorld~\cite{textworld}, and the agents act
-step by step in the style of ReAct~\cite{react}.
+anomaly of databases~\cite{berenson}. Checking current admissibility is analogous to
+optimistic validation~\cite{kung} at the level of individual commands. ALFWorld builds on
+TextWorld~\cite{textworld}, and the agents act step by step in the style of ReAct~\cite{react}.
 
 % =============================================================================================
 % Limitations and Conclusion
 % =============================================================================================
 \section{Limitations and Conclusion}\label{sec:conclusion}
-\paragraph{Limitations.} All agents share one model, and the environment is a resettable text
-simulator; snapshot-based restoration for richer environments was designed but not implemented.
-Live recovery covers mid-episode faults of the development games with the fault identity given;
-the remaining experiments, including all held-out recovery, replay recorded calls, and
-detection-triggered recovery is composed from recorded runs. Faults are synthetic, unauthorized
-actions are defined by object type, and misattribution was tested only as the same agent one
-step away. The other actor makes one change through the agents' body and was studied on the
-development games only, whose pilots served for debugging (no parameters were tuned).
-Confidence intervals rest on 16--18 games.
+\paragraph{Limitations.} We use one model and one resettable text simulator, with synthetic single
+faults injected only into episodes whose fault-free run succeeds. Live recovery ran on the
+development games; held-out recovery replayed cached calls. Both detection results are offline
+estimates built from recorded runs, and blame was shifted by only one step. The other actor made a
+single change, before recovery. With 16--18 games, confidence intervals are wide.
 
-\paragraph{Conclusion.} Tracking dependencies between agent results supports efficient and safe
-recovery when the faulty result is known: cutoff restored every task without unauthorized actions
-for about half the recomputation of a restart, on held-out games as on the development games,
-compensation restored most environments without a reset, and irreversible effects were reported
-rather than hidden. Its precision is inexpensive to track but must be made robust to
-misattribution, which a small margin achieves; the remaining limitation is detection. When other
-actors share the environment, validating observations against the world preserves their changes
-better than a reset and removes stale views. All tables and figures are regenerated from the
-results archive by
-\code{analysis/}, with commands in \code{docs/report/phase2.md}.
+\paragraph{Conclusion.} Selective recovery makes repairing a multi-agent LLM workflow cheap once
+the faulty result is known: cutoff repaired every tested task for less than half the work of a
+restart, on development and held-out games. What remains hard is finding the fault promptly and
+precisely, and restoring an environment that irreversible actions or other actors have changed.
+Evaluations of recovery should therefore report removed faults, executed actions and preserved
+external changes alongside task success. Experiment schedules and reproduction commands are in
+\code{docs/report/phase2.md}.
 
 % =============================================================================================
 % References
@@ -725,6 +560,9 @@ M.~Hausknecht. ALFWorld: Aligning text and embodied environments for interactive
 \emph{ICLR}, 2023.
 \bibitem{rdd} M.~Zaharia et al. Resilient distributed datasets: A fault-tolerant abstraction for
 in-memory cluster computing. In \emph{NSDI}, 2012.
+\bibitem{memoryrepair} Y.~Wang et al. From faulty memories to corrected actions:
+Dependency-guided rollback repair for memory-augmented agents.
+\href{https://arxiv.org/abs/2608.10502}{arXiv:2608.10502}, 2026.
 \bibitem{whowhen} S.~Zhang, M.~Yin, et al. Which agent causes task failures and when? On
 automated failure attribution of LLM multi-agent systems. In \emph{ICML}, 2025.
 \end{thebibliography}
